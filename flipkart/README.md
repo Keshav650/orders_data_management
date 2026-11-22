@@ -1,140 +1,117 @@
 # Flipkart Ledger
 
-A separate local application for downloaded Flipkart orders and settlement
-reports. Its database, frontend, CSS and launch scripts are independent of
-Meesho. No API credentials or paid service are needed.
+Select a selling account in the sidebar. Existing data remains in Main account;
+new accounts start empty. See [account storage and backups](../MULTI_ACCOUNT.md).
+
+Local orders, returns and reconciliation workspace using downloaded Flipkart
+CSV/XLSX reports. Its layout follows the Amazon and Meesho ledgers; its database
+and calculations remain independent.
 
 ## Start and stop
 
-Double-click **start.bat** in this folder. The app opens at
-http://127.0.0.1:8770 and runs locally on this computer. Use **stop.bat** to
-stop only Flipkart. Closing the browser does not stop the server.
+Double-click `start.bat` and open http://127.0.0.1:8770. Use `stop.bat` to stop
+the server. Closing the browser does not stop it. Python 3.11+ and the packages
+in `requirements.txt` are required; the launcher also supports the bundled runtime.
 
-The launcher uses this project's virtual environment when present, otherwise
-the bundled Python runtime on this computer, then system Python. On another
-computer, install Python 3.11+ and `pip install -r requirements.txt`.
+## Workspace
 
-## Your initial files
+- **Overview:** selected-order net cash, profit after checks, unpaid items and
+  review counts, with direct links to the work queues.
+- **Product Performance:** compact SKU comparison with profit coverage, units,
+  returns and unpaid counts. Click a SKU to open its orders.
+- **Orders:** searchable, paginated order list. By day is a secondary view here.
+- **Awaiting payment:** active items with no dated settlement through the cutoff.
+  Reports do not establish full expected payout, so no amount owed is invented.
+- **Returns & RTO:** one inspection and claims queue with RTO/RVP filters.
+  Open an order to record cumulative sellable, damaged, missing and wrong units.
+- **Products & costs:** purchase per unit, packaging per order item, dated cost
+  history and return policies. Blank costs remain unknown; explicit zero is valid.
+  Edit any number of products, then use **Update costs** once. Only changed SKUs
+  are saved, together in one transaction; an invalid product saves none of them.
+- **Reconciliation:** account-wide cash and source controls. Unmatched payments,
+  account charges, undated rows and all entries are expandable evidence sections.
+- **Import files:** preview folder files or uploads, then save the exact preview.
+  Import order snapshots oldest first. Back up the database from the sidebar.
 
-All six supplied XLSX files were imported into `data/flipkart.sqlite3`.
-Original input files are untouched. See [INPUT_ANALYSIS.md](INPUT_ANALYSIS.md)
-for counts, settlement totals and source limitations.
+### Returns report imports
 
-## Using the application
+The fulfilment Returns CSV/XLSX is detected separately from orders and payments.
+Each Return ID retains its original rows and successive file snapshots. Different
+returns for one order item stay separate. Approval, completion and cancellation
+dates determine visibility through the payment cutoff. Import snapshots oldest
+first: these exports do not provide a reliable export timestamp.
 
-1. **Overview:** select order dates, payments-through date and optionally a SKU.
-   Order profit includes every matching payment through that cutoff, even when
-   the order and payment are in different months.
-2. **Products & costs:** enter purchase price per unit and packaging per order
-   item. Blank is unknown; an explicit zero is valid. Set the effective date to
-   `0001-01-01` for initial costs covering all historical orders. Later price
-   changes apply from their selected date, using the order date for selection.
-   Use the **All historical orders** checkbox to apply initial costs without
-   entering a date. Each product shows Saved or a specific error after submission;
-   saving one product preserves unsaved entries in other products.
-   Costs are kept separate from Meesho. The view date lets you inspect older
-   or scheduled costs, and Cost history lists saved versions.
-3. **Non-returnable SKU:** checked by default, as requested. Payment evidence
-   makes profit eligible without a return-window wait once costs are known.
-   Uncheck it and enter the return window for a returnable product.
-4. **Orders:** search an order ID, item ID or SKU. Open an item to see all
-   financial rows and original source fields.
-5. **Returns & recovery:** a return overrides the non-returnable setting.
-   Logistics Return is **RTO** and Customer Return is **RVP**, with separate
-   totals and filters on Orders and Returns & recovery. The Overview also shows
-   these totals. A return without an explicit payment type stays Unclassified;
-   an item with both RTO and RVP rows is Mixed, so it is not counted twice.
-   Confirm sellable, damaged or lost goods and the effective confirmation date.
-   For sellable goods, enter the recovered unit count. Only those units' purchase
-   cost is removed; packaging remains charged. A source status of Product
-   Delivered does not establish sellable stock. A requested return stays under
-   review until the order snapshot shows it completed.
-6. **Settlement ledger:** view source-summary tie-outs, account transactions,
-   unmatched payments, undated entries and all dated settlement rows.
-7. **Import files:** place later reports in `input/`, or select CSV/XLSX files
-   from your computer. Preview and save each report. Import newest order
-   snapshots last; the imported snapshot updates the current order status.
-8. **Export CSV** exports the selected order report. **Download database backup**
-   saves a complete SQLite snapshot, including imports and original file bytes.
+Courier returns classify as RTO and customer returns as RVP. Active matched
+returns show Return requested; completed matched returns show Returned. Original
+order snapshots are preserved. Explicit Delivered completion means reported
+receipt evidence for the resellable default, without creating an inventory receipt.
+Manual inspections and claims are never overwritten.
+Manual status corrections remain active and conflicting returns require review.
+Cancelling one request does not cancel an order or another Return ID.
 
-Order details shows settlement, dated purchase cost, charged unit count and
-packaging as a calculation breakdown. Positive settlement can still produce a
-loss when the saved costs exceed it; use Edit costs to correct a mistaken input.
+Preview flags unmatched orders, quantity/SKU differences and dates before orders.
+These rows remain available under Return report matching checks. Missing orders
+are not invented, and conflicting rows do not rewrite whole-order lifecycle
+statuses or quantities. They automatically link when the matching order arrives.
+Return Result values do not create refunds or compensation. Replacement and
+unrecognized outcomes stay in review, except that an unknown outcome code alone
+does not block a completed, explicitly received RTO. Explicit replacement/exchange
+outcomes still require review. Pickup reports are not imported.
 
-## Calculation and import rules
+Order details show one calculation and, for returns, one inspection form.
+Return details put inspection first; payment calculations and tracking are
+expandable. Single-unit returns use one outcome selector, while multi-unit
+returns retain quantity fields. Claim, evidence and notes are grouped together;
+existing claim details open automatically. The returns list omits repeated
+profit figures and keeps order, type, inspection, claim and payment columns.
+Payment reviews, status corrections, offers, addresses and source evidence are
+expandable. These actions preserve original imports and amounts.
 
-Profit = signed bank settlement − purchase price × units retained − packaging.
-This is cash-based order profit. GST-inclusive/otherwise cost values are used
-exactly as entered. Tax credits are informational; no tax filing or tax-adjusted
-profit calculation is made.
+## Financial rules
 
-- Monetary values are stored as integer millionths of a rupee, preserving
-  Flipkart's three-decimal settlement and tax values. Display rounds to at most
-  three decimals; CSV export preserves up to six.
-- Order item IDs remain text. `OI:` and the quoted `SKU:` export wrappers are
-  normalized. SKU case and punctuation are preserved; discrepancies stay visible.
-- NEFT identifies a bank payout, not a unique financial event. Original rows and
-  file controls are retained for audit. Identical order rows are counted once by
-  item, SKU, order/payment dates, sheet, full financial breakdown and available
-  transaction/claim references, even when NEFT or return status changes. Repeats
-  within a file are also counted once. Prefer the actual bank reference over a
-  preliminary DISBURSEMENT status. Account-level rows retain their references.
-  Different financial amounts, breakdowns, dates or explicit event IDs remain
-  distinct. Dashboard, offers, profit, exports and settlement history use counted
-  rows; order details separately show excluded duplicates. Raw file totals still
-  describe each export and may overlap. No original imported data is deleted.
-- All workbook financial sheets are parsed. Summary and GST_Details are not
-  added as separate cash transactions. Bank totals are checked against the
-  workbook's Net Bank Settlement summary; a mismatch blocks import.
-- Ads wallet entries, non-order compensation and service charges stay separate
-  from order profit. They enter the account bank totals when dated. No advertising
-  cost is inferred from wallet transfers. Unknown worksheets are reported in
-  preview; CSV files without a summary have no independent source tie-out.
-- A settlement record can be zero or negative. A fee/offer-only credit is not
-  taken as evidence of a paid sale. Normal sale eligibility requires a positive
-  sale amount and positive bank amount on a row. Return settlements may have
-  zero/negative bank values and are handled through recovery review.
-- The files have no complete expected settlement value; paid does not mean a
-  final payout is guaranteed. Later refunds, compensation and fees revise profit.
-- Cancelled/rejected orders without settlements are excluded. Any financial
-  rows attached to them remain visible as anomalies. Exchange/replacement costs
-  require review rather than guessing additional product costs.
-- Payments-through filters financial dates and dated recovery decisions.
-  Order statuses and return policies come from the latest imported/saved state;
-  this is not a historical reconstruction of every status or policy change.
-- File imports retain source row provenance and original bytes. Invalid rows
-  block the entire file; the importer does not silently save a partial file.
+Current result = signed net settlement - purchase cost of units not confirmed
+sellable - packaging. Fees already included in net cash are not deducted again.
+Received returns are resellable by default under the seller's workflow. Units
+without an explicit inspection release purchase cost only when return-delivery
+evidence exists. Recorded damaged, missing or wrong-product units retain cost.
+The default is labelled separately and does not fabricate inspection records or
+inventory receipts. Returns without delivery evidence, conflicting quantities or
+multiple active Return IDs remain in review. Partial/missing refunds also block it,
+independently of inspection completion. Partial-return quantities cannot be
+established from settlement reports alone; uncertain refunds stay in review.
 
-## Checks
+Profit after checks includes only items whose configured checks are resolved.
+It is not a guarantee of final payout or verification against bank statements.
+Current result is provisional; later refunds, credits and inspections revise it.
+An inspected loss with known costs can be recorded before payment. Returns
+without receipt evidence remain unresolved. Fully refunded, undispatched prepaid cancellations
+retain their separate zero-stock-cost treatment.
 
-Run from this folder:
+Payment cutoff applies to settlements, inspections, manual returns, corrections
+and payment reviews. Review history now preserves different effective dates;
+previously overwritten reviews cannot be reconstructed. Same-date edits replace
+that date's decision. Order snapshots and SKU policies use the latest saved state.
+
+Order item IDs remain text; monetary storage uses integer millionths of a rupee.
+Identical order financial events count once across overlapping files, while source
+rows and file bytes stay available for audit. Account-level references remain
+distinct. Workbook summary mismatches and invalid rows block the entire import.
+Account charges are not silently allocated to products. GST information does not
+constitute tax-adjusted profit. Stock recovery is not a complete inventory ledger.
+
+## Verification
+
+From this folder:
 
 ```powershell
 python -m unittest discover -s tests
+node tests/test_daily.js
+node tests/test_workspace.js
 ```
 
-Tests cover the supplied XLSX totals, CSV parsing, quantity-based costs, dated
-prices, unpaid/zero/negative payments, later refunds, partial recovery, payout
-deduplication, unmatched payments, import errors and HTTP access protections.
+Tests cover supplied workbook controls, import idempotency, dated costs, refunds,
+partial return inspections, review history, evidence protection, frontend queues,
+daily drilldowns and HTTP access protections. Tests use temporary databases.
 
-The SKU dashboard groups the selected order period and payment cutoff by order SKU. It shows recognized and provisional profit, profit coverage, per-unit profit, margin against recognized net settlement, delivered/RVP/RTO units, other status groups, recovered stock and review counts. Units use order quantities; return groups take precedence over delivered status. Payment files do not establish partial-return quantities. Click a SKU to see its orders, or export the filtered SKU summary as CSV.
-
-Offer information is display-only. Overview and SKU summaries show signed posted offer amounts, seller share and derived Flipkart remainder. Orders/Returns support applied, no offer reported, seller contribution and unknown filters. Application checks transaction and buyer details through the payment cutoff; reversals do not erase application history. Buyer details are not summed, and blank or absent fields remain unknown. Settlement, costs and profit calculations are unchanged.
-
-Return inspection: RTO and RVP have separate outcome totals. Enter cumulative sellable, damaged, missing/suspected-theft and wrong-product unit counts per order, with an update date, notes, evidence reference and claim status. Unassigned units remain pending inspection and are assumed resellable for profit until an actual outcome is recorded. Only sellable units remove purchase cost; all other units retain it, with packaging charged once. Claim status never adds compensation; imported settlements remain the financial source. Dated inspections preserve earlier payment-cutoff views. Damaged and lost recovery entries retain their purchase cost; any unassigned units in partial sellable recovery are assumed resellable.
-
-Navigation now has one Returns tab with Payments & profit and Inspection & claims views. Switching views preserves the selected RTO/RVP category and search. Both views share the date and SKU filters and the same order details.
-`nManually reported returns can be added or classified from order details when an imported snapshot still says Delivered. The effective reporting date controls visibility, and original status and settlements remain intact. Order and item IDs are both searchable in both Returns views.
-Inspected damaged, missing or wrong-product returns record their calculable purchase and packaging cost loss before the first payment. They show Loss recorded while payment remains Unpaid. Later signed settlements revise that same result; cost is never deducted twice. Missing costs and other reconciliation issues still require review.
-
-Order-CSV support: the customer/invoice export is detected as orders_details in the same upload and input-folder preview flow. It strips the item ID apostrophe, parses named-month order dates and stores customer/address/PIN/invoice data separately. Matching items retain original SKU labels, detailed dates and all source snapshots; the CSV status becomes current. New items are added without guessed delivery/return dates. Identity/date/quantity conflicts reject the whole import. Blank fields never erase existing detail. Import snapshots oldest first, newest last; export timestamps are absent, so freshness cannot be established automatically. Invoice amounts never enter settlement calculations. Addresses appear in both Returns views and order details.
-
-Payout review: Orders display Recognized reconciliation as Settled. Exactly two rows under the same order item, date, sheet and nonempty payout reference are automatically accepted when one is a sale settlement and one is a separate offer settlement, both have positive net amounts, neither carries a return/refund/protection entry, and each primary exported financial breakdown exactly equals its net bank value. All other multiple-row groups remain in Review, and missing costs or other issues remain blocking. Order details show entry types, sale and offer components, and the payout review result. Net bank amounts remain the only settlement total; offer components are never added a second time. This checks imported report consistency, not bank receipt or full expected payout completeness.
-
-Daily orders: one row per order-placement date, following the shared order period, SKU and payment cutoff. Unique order IDs count once per metric, while money sums all their matching items. Pickup uses recorded dispatch through the cutoff. Daily counts and financial totals link to Orders using the same date and category predicate, with clear/back controls. Return net settlements and refund entries are informational subsets of total cash. Pending counts active items without settlement rows; final expected payout is unavailable and no pending cash estimate is invented. Counts overlap across lifecycle stages.
-
-Payment review controls: order details allow Automatic checks, Confirm payments received or Keep in review, with notes. Confirmation clears only multiple-payout-row warnings (and sale-evidence warnings when imported net cash is positive), never missing costs or return/other blockers. Reviews match the exact deduplicated financial entry set and apply from the selected cutoff; changed payments invalidate the saved review. Imported amounts remain unchanged. Marketplace fee sum headings are recognized independently of shifting workbook column letters for automatic sale-plus-offer verification.
-
-Order status correction: order details provide Delivered to customer and other lifecycle statuses with an effective date, optional actual delivery date and required reason. Dated corrections preserve original order rows and are superseded when a new order report updates that item. Use imported status records an undo. Delivered removes order-report/manual return flags and charges purchase cost for all units; actual return settlement evidence is preserved and triggers a conflict review. Historical cutoff views and stale-source validation are supported.
-
-Cancelled prepaid orders with no recorded dispatch are automatically settled when their positive sale amount is exactly offset by signed refunds and total net settlement is zero or negative. Purchase and packaging cost are zero for these cancellations; residual fees remain a recognized loss. Missing/incomplete refunds, positive residual net cash or dispatched cancellations stay in review. Financial rows and original statuses remain intact.
+A pre-rebuild database snapshot is archived under the central data root at `archive/project/flipkart/data/workspace-rebuild-backup.sqlite3`.
+The UI QA copy is separate from the live ledger.

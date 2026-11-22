@@ -1,7 +1,7 @@
-const fs=require('fs'),vm=require('vm'),assert=require('assert');
-const elements=new Map();const document={querySelector(s){if(!elements.has(s))elements.set(s,{value:'',hidden:false,innerHTML:'',textContent:'',classList:{toggle(){}}});return elements.get(s);},querySelectorAll(){return []}};
+const fs=require('fs'),vm=require('vm'),assert=require('assert'),path=require('path');
+const elements=new Map();const document={querySelector(s){if(!elements.has(s))elements.set(s,{value:'',hidden:false,innerHTML:'',textContent:'',classList:{toggle(){}},addEventListener(){}});return elements.get(s);},querySelectorAll(){return []}};
 const context=vm.createContext({document,URLSearchParams,Intl,console});
-vm.runInContext(fs.readFileSync('flipkart/static/app.js','utf8').replace(/initialize\(\);\s*$/,''),context);
+vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8').replace(/initialize\(\);\s*$/,''),context);
 vm.runInContext(`data={as_of:'2026-10-11',orders:[
 {item_id:'a1',order_id:'A',ordered_on:'2026-10-01',dispatched_on:'2026-10-02',return_category:'RTO',returned:true,status:'RETURNED',payment_count:1,net:20000000,excluded:false},
 {item_id:'a2',order_id:'A',ordered_on:'2026-10-01',dispatched_on:'2026-10-02',return_category:'RTO',returned:true,status:'RETURNED',payment_count:1,net:10000000,excluded:false},

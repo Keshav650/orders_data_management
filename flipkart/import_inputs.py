@@ -3,6 +3,9 @@ import argparse
 import json
 from contextlib import closing
 from pathlib import Path
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from data_paths import database,check_default
 from core import connect, parse_file, preview, commit_file, report, rupees
 
 ROOT=Path(__file__).resolve().parent
@@ -10,7 +13,7 @@ ROOT=Path(__file__).resolve().parent
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--save',action='store_true')
-    parser.add_argument('--db',type=Path,default=ROOT/'data'/'flipkart.sqlite3')
+    parser.add_argument('--db',type=Path,default=database('flipkart'))
     args=parser.parse_args()
     parsed=[]
     for path in sorted((ROOT/'input').iterdir()):
@@ -23,6 +26,7 @@ def main():
     if any(r['errors'] for r,_ in parsed):
         raise SystemExit('Import stopped: correct the errors shown above.')
     if args.save:
+        check_default(args.db,'flipkart')
         with closing(connect(args.db)) as db:
             for r,payload in sorted(parsed,key=lambda p:p[0]['kind']!='orders'):
                 result=commit_file(db,r,payload)

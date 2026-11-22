@@ -26,7 +26,8 @@ On the host itself, use http://127.0.0.1:8766. Enter username **team** and the
 password shown by the launcher when the browser asks for credentials.
 
 Optional **start.bat --local** runs personal mode on port 8765. Both modes use
-the same `data/meesho.sqlite3` database. Your existing imports remain available.
+the same central Meesho databases. Your existing imports remain available. See
+[DATA_STORAGE.md](../DATA_STORAGE.md) for the database locations; team credentials stay in the existing configuration file.
 
 ## 2. Allow access through Windows Firewall (once)
 

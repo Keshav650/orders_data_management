@@ -37,8 +37,8 @@ class LedgerTests(unittest.TestCase):
         payload=csv_file(ORDER_HEADERS,[[f'OI:{iid}',f'OD{iid}',ordered,status,'"""SKU:A"""','Title',quantity,'2026-07-05',return_on]])
         return commit_file(self.db,parse_file('order.csv',payload),payload)
 
-    def payment(self,net='120.123',paid='2026-07-10',sale='150',refund='0',rt='',neft='N1',iid='100',copies=1):
-        row=[neft,paid,net,iid,'A','2026-07-01',sale,refund,'0',rt,'Product Delivered' if rt else 'NA']
+    def payment(self,net='120.123',paid='2026-07-10',sale='150',refund='0',rt='',neft='N1',iid='100',copies=1,received=True):
+        row=[neft,paid,net,iid,'A','2026-07-01',sale,refund,'0',rt,'Product Delivered' if rt and received else 'NA']
         payload=csv_file(PAY_HEADERS,[row]*copies)
         return commit_file(self.db,parse_file('pay.csv',payload),payload)
 
@@ -50,8 +50,8 @@ class LedgerTests(unittest.TestCase):
 
     def test_sku_totals_count_units_once_and_keep_unresolved_profit_separate(self):
         self.order(iid='100',quantity=2);self.payment(iid='100');self.cost()
-        self.order(iid='200',quantity=3,status='RETURNED');self.payment(iid='200',rt='Logistics Return',net='-10',refund='-150')
-        self.order(iid='300',quantity=4,status='RETURNED');self.payment(iid='300',rt='Customer Return',net='-20',refund='-150')
+        self.order(iid='200',quantity=3,status='RETURNED');self.payment(iid='200',rt='Logistics Return',net='-10',refund='-150',received=False)
+        self.order(iid='300',quantity=4,status='RETURNED');self.payment(iid='300',rt='Customer Return',net='-20',refund='-150',received=False)
         self.order(iid='400',quantity=5,status='RETURNED')
         self.order(iid='500',quantity=6,status='CANCELLED')
         self.order(iid='600',quantity=7,status='APPROVED')
@@ -60,10 +60,10 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual((s['units'],s['processed_units'],s['delivered_units'],s['rto_units'],s['rvp_units']),(27,14,2,3,4))
         self.assertEqual((s['unclassified_units'],s['cancelled_units'],s['other_units']),(5,6,7))
         self.assertEqual(s['received'],report_data['totals']['received'])
-        self.assertEqual(s['profit'],money('35.123')-money('15')-money('25'))
-        self.assertEqual(s['provisional'],s['profit'])
-        self.assertEqual((s['recognized_orders'],s['review_orders'],s['unpaid_orders']),(3,0,2))
-        self.assertEqual(s['profit_per_unit'],s['profit']/9)
+        self.assertEqual(s['profit'],money('35.123'))
+        self.assertEqual(s['provisional'],money('35.123')-money('135')-money('185'))
+        self.assertEqual((s['recognized_orders'],s['review_orders'],s['unpaid_orders']),(1,2,2))
+        self.assertEqual(s['profit_per_unit'],s['profit']/2)
         save_recovery(self.db,dict(item_id='200',state='sellable',quantity=2,effective_on='2026-07-15'))
         s=report(self.db,as_of='2026-08-01')['sku_totals'][0]
         self.assertEqual(s['recovered_units'],2)
@@ -249,15 +249,16 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(result['offer_status'],'None')
 
     def test_inspected_rto_and_rvp_outcomes_and_claims(self):
-        self.order(iid='100',quantity=4,status='RETURNED');self.payment(iid='100',rt='Logistics Return',net='-10');self.cost()
+        self.order(iid='100',quantity=4,status='RETURNED');self.payment(iid='100',rt='Logistics Return',net='-10',received=False);self.cost()
         self.order(iid='200',status='RETURNED');self.payment(iid='200',rt='Customer Return',net='-20')
         inspection=dict(item_id='100',sellable_units=1,damaged_units=1,missing_units=1,wrong_units=0,effective_on='2026-07-15',notes='Empty package',evidence='photo.jpg',claim_reference='C1',claim_status='Approved')
         save_recovery(self.db,inspection)
         r=report(self.db,as_of='2026-07-16');o=next(o for o in r['orders'] if o['item_id']=='100')
         self.assertEqual(o['awaiting_inspection_units'],1)
-        self.assertEqual(o['profit'],money('-95'))
-        self.assertEqual(o['provisional'],money('-95'))
-        self.assertEqual(o['assumed_sellable_units'],1)
+        self.assertIsNone(o['profit'])
+        self.assertEqual(o['provisional'],money('-135'))
+        self.assertEqual(o['assumed_sellable_units'],0)
+        self.assertIn('Return inspection incomplete',o['issues'])
         self.assertEqual(r['return_totals']['RTO']['missing_units'],1)
         self.assertEqual(r['return_totals']['RTO']['loss_cost'],money('80'))
         self.assertEqual(r['return_totals']['RVP']['awaiting_units'],1)
@@ -265,12 +266,70 @@ class LedgerTests(unittest.TestCase):
         inspection.update(wrong_units=1,effective_on='2026-07-17',claim_status='Paid')
         save_recovery(self.db,inspection)
         o=next(o for o in report(self.db,as_of='2026-07-18')['orders'] if o['item_id']=='100')
-        self.assertEqual(o['profit'],money('-135'))
+        self.assertIsNone(o['profit'])
+        self.assertEqual(o['provisional'],money('-135'))
+        self.assertIn('Return refund appears incomplete',o['issues'])
         self.assertEqual(o['net'],money('-10'))
         self.assertEqual(o['inspection']['notes'],'Empty package')
         self.assertEqual(o['inspection']['wrong'],1)
         inspection['wrong_units']=2
         with self.assertRaises(ValueError):save_recovery(self.db,inspection)
+
+    def test_partial_return_never_looks_settled_before_inspection_or_refund(self):
+        self.order(quantity=2,status='RETURNED');self.cost();self.payment(net='120')
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-15',sellable_units=1,damaged_units=0,missing_units=0,wrong_units=0))
+        r=self.result()
+        self.assertEqual(r['provisional'],money('75'))
+        self.assertIsNone(r['profit']);self.assertEqual(r['state'],'Review')
+        self.assertIn('Return inspection incomplete',r['issues'])
+        self.assertIn('Return refund appears incomplete',r['issues'])
+        self.assertIsNone(self.result('2026-07-14')['profit'])
+        self.assertEqual(self.result('2026-07-14')['purchase_total'],money('80'))
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-20',sellable_units=2,damaged_units=0,missing_units=0,wrong_units=0))
+        self.assertIsNone(self.result()['profit'])
+        self.payment(net='-150',sale='0',refund='-150',rt='Customer Return',paid='2026-07-21',neft='N2')
+        self.assertEqual(self.result()['profit'],money('-35'))
+        self.assertEqual(self.result('2026-07-16')['provisional'],money('75'))
+
+    def test_payment_review_history_preserves_prior_cutoff(self):
+        from core import save_payment_review
+        self.order();self.cost();self.payment()
+        fingerprint=self.result()['payment_fingerprint']
+        save_payment_review(self.db,dict(item_id='100',as_of='2026-07-11',status='review',fingerprint=fingerprint))
+        save_payment_review(self.db,dict(item_id='100',as_of='2026-07-20',status='confirmed',fingerprint=fingerprint))
+        self.assertIn('Payments manually flagged for review',self.result('2026-07-12')['issues'])
+        self.assertIsNotNone(self.result('2026-07-21')['profit'])
+
+    def test_legacy_recovery_cannot_erase_evidence_or_precede_return(self):
+        self.order();self.cost();self.payment()
+        with self.assertRaises(ValueError):save_recovery(self.db,dict(item_id='100',effective_on='2026-06-01',state='lost'))
+        save_manual_return(self.db,dict(item_id='100',effective_on='2026-07-15',category='RVP'))
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-16',sellable_units=0,damaged_units=1,missing_units=0,wrong_units=0,notes='Evidence',claim_status='Pending'))
+        with self.assertRaises(ValueError):save_recovery(self.db,dict(item_id='100',effective_on='2026-07-16',state='sellable'))
+        r=self.result()
+        self.assertEqual(r['inspection']['notes'],'Evidence');self.assertEqual(r['inspection']['claim_status'],'Pending')
+
+    def test_bulk_cost_update_is_atomic(self):
+        from core import save_products
+        self.order();self.cost()
+        self.db.execute("INSERT INTO fk_products(sku,title) VALUES ('B','Second')");self.db.commit()
+        update=dict(sku='A',cost='60',packaging='7',effective_on='0001-01-01')
+        with self.assertRaisesRegex(ValueError,'B'):
+            save_products(self.db,[update,dict(sku='B',cost='-1',packaging='0')])
+        self.assertEqual(self.db.execute("SELECT purchase FROM fk_costs WHERE sku='A'").fetchone()[0],money('40'))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM fk_costs WHERE sku='B'").fetchone()[0],0)
+        self.assertEqual(save_products(self.db,[update,dict(sku='B',cost='0',packaging='',effective_on='2026-07-01')]),2)
+        self.assertEqual(self.db.execute("SELECT purchase FROM fk_costs WHERE sku='A'").fetchone()[0],money('60'))
+        row=self.db.execute("SELECT * FROM fk_costs WHERE sku='B'").fetchone()
+        self.assertEqual(row['purchase'],0);self.assertIsNone(row['packaging'])
+
+    def test_bulk_cost_update_rejects_duplicates_without_writing(self):
+        from core import save_products
+        self.order();self.cost()
+        update=dict(sku='A',cost='60',packaging='7')
+        with self.assertRaises(ValueError):save_products(self.db,[update,update])
+        self.assertEqual(self.db.execute("SELECT purchase FROM fk_costs WHERE sku='A'").fetchone()[0],money('40'))
+        with self.assertRaises(ValueError):save_products(self.db,[])
 
     def test_paid_nonreturnable_profit_and_quantity(self):
         self.order(quantity=2);self.payment();self.cost()
@@ -362,16 +421,20 @@ class LedgerTests(unittest.TestCase):
         self.order(status='RETURN_REQUESTED',quantity=2);self.cost(cost='800',packaging='25')
         save_recovery(self.db,dict(item_id='100',effective_on='2026-07-15',sellable_units=0,damaged_units=1,missing_units=0,wrong_units=0))
         o=self.result('2026-07-16')
-        self.assertEqual(o['profit'],money('-825'))
-        self.assertEqual(o['state'],'Loss recorded')
+        self.assertIsNone(o['profit'])
+        self.assertEqual(o['provisional'],money('-1625'))
+        self.assertEqual(o['state'],'Unpaid')
         self.assertEqual(o['payment_status'],'Unpaid')
         self.assertIsNone(self.result('2026-07-14')['profit'])
-        self.assertEqual(report(self.db,as_of='2026-07-16')['sku_totals'][0]['profit'],money('-825'))
+        self.assertIsNone(report(self.db,as_of='2026-07-16')['sku_totals'][0]['profit'])
         self.payment(net='-100',paid='2026-07-20',sale='0',refund='-100',rt='Customer Return')
+        self.assertEqual(self.result('2026-07-21')['provisional'],money('-925'))
         self.assertEqual(self.result('2026-07-21')['profit'],money('-925'))
         self.payment(net='50',paid='2026-07-25',sale='0',neft='N2')
-        self.assertEqual(self.result('2026-07-26')['profit'],money('-875'))
-        self.assertEqual(self.result('2026-07-16')['profit'],money('-825'))
+        self.assertEqual(self.result('2026-07-26')['provisional'],money('-875'))
+        self.assertEqual(self.result('2026-07-16')['provisional'],money('-1625'))
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-27',sellable_units=1,damaged_units=1,missing_units=0,wrong_units=0))
+        self.assertEqual(self.result('2026-07-28')['profit'],money('-875'))
 
     def test_unpaid_loss_with_missing_cost_is_unknown(self):
         self.order(status='RETURNED')
@@ -384,15 +447,18 @@ class LedgerTests(unittest.TestCase):
         self.payment(net='-120.123',paid='2026-08-10',sale='0',refund='-150',rt='Customer Return',neft='N2')
         self.assertEqual(self.result()['profit'],money('75.123'))
         self.assertEqual(self.result('2026-08-20')['profit'],money('-5'))
+        self.assertEqual(self.result('2026-08-20')['provisional'],money('-5'))
         save_recovery(self.db,dict(item_id='100',state='sellable',effective_on='2026-08-15',quantity=1))
         self.assertEqual(self.result('2026-08-20')['profit'],money('-5'))
 
     def test_partial_sellable_recovery_only_removes_recovered_units(self):
-        self.order(quantity=2,status='RETURNED',return_on='2026-07-15');self.payment(rt='Customer Return');self.cost()
+        self.order(quantity=2,status='RETURNED',return_on='2026-07-15');self.payment(rt='Customer Return',received=False);self.cost()
         save_recovery(self.db,dict(item_id='100',state='sellable',effective_on='2026-07-20',quantity=1))
-        self.assertEqual(self.result()['purchase_total'],0)
-        self.assertEqual(self.result()['profit'],money('115.123'))
-        self.assertEqual(self.result()['assumed_sellable_units'],1)
+        self.assertEqual(self.result()['purchase_total'],money('40'))
+        self.assertIsNone(self.result()['profit'])
+        self.assertEqual(self.result()['provisional'],money('75.123'))
+        self.assertEqual(self.result()['assumed_sellable_units'],0)
+        self.assertIn('Return refund appears incomplete',self.result()['issues'])
 
     def test_manual_return_retains_source_status_and_respects_date(self):
         self.order();self.payment();self.cost()
@@ -402,7 +468,8 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(o['returned'])
         self.assertEqual(o['status'],'DELIVERED')
         self.assertEqual(o['return_category'],'Unclassified')
-        self.assertEqual(o['profit'],money('115.123'))
+        self.assertIsNone(o['profit'])
+        self.assertEqual(o['provisional'],money('75.123'))
         self.assertEqual(o['net'],money('120.123'))
         save_manual_return(self.db,dict(item_id='100',effective_on='2026-07-17',category='RVP'))
         self.assertEqual(self.result('2026-07-18')['return_category'],'RVP')

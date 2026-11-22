@@ -1,0 +1,217 @@
+"""Shared physical stock. Marketplace accounts own listings, never warehouse stock."""
+import csv
+import hashlib
+import io
+import json
+import sqlite3
+import uuid
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone, date
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from selling_accounts import read_accounts
+
+SCHEMA='''
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,sku TEXT NOT NULL UNIQUE,
+ name TEXT NOT NULL,unit TEXT NOT NULL,notes TEXT NOT NULL DEFAULT '',reorder_level INTEGER NOT NULL DEFAULT 0 CHECK(reorder_level>=0));
+CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,marketplace TEXT NOT NULL,name TEXT NOT NULL);
+INSERT OR IGNORE INTO accounts VALUES('amazon-main','amazon','Amazon · Main');
+INSERT OR IGNORE INTO accounts VALUES('flipkart-main','flipkart','Flipkart · Main');
+INSERT OR IGNORE INTO accounts VALUES('meesho-main','meesho','Meesho · Main');
+CREATE TABLE IF NOT EXISTS listings(id INTEGER PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),
+ seller_sku TEXT NOT NULL,title TEXT NOT NULL,UNIQUE(account_id,seller_sku));
+CREATE TABLE IF NOT EXISTS components(listing_id INTEGER REFERENCES listings(id),product_id INTEGER REFERENCES products(id),
+ units INTEGER NOT NULL CHECK(units>0),PRIMARY KEY(listing_id,product_id));
+CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY,request_id TEXT NOT NULL UNIQUE,fingerprint TEXT NOT NULL,
+ kind TEXT NOT NULL,scope TEXT NOT NULL,reference TEXT NOT NULL,occurred_on TEXT NOT NULL,notes TEXT NOT NULL,
+ payload TEXT NOT NULL,reversal_of TEXT UNIQUE REFERENCES documents(id),created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE(kind,scope,reference));
+CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,document_id TEXT NOT NULL REFERENCES documents(id),
+ product_id INTEGER NOT NULL REFERENCES products(id),bucket TEXT NOT NULL CHECK(bucket IN ('sellable','damaged')),
+ quantity INTEGER NOT NULL CHECK(quantity!=0));
+CREATE INDEX IF NOT EXISTS stock_product ON movements(product_id,bucket);
+CREATE TABLE IF NOT EXISTS openings(product_id INTEGER PRIMARY KEY REFERENCES products(id),document_id TEXT REFERENCES documents(id));
+'''
+
+def today():return datetime.now(timezone(timedelta(hours=5,minutes=30))).date().isoformat()
+def text(value):return str(value or '').strip()
+def integer(value,label='Quantity',minimum=None):
+    s=str(value).strip()
+    try:n=int(s)
+    except (ValueError,TypeError):raise ValueError(label+' must be a whole number') from None
+    if str(n)!=s and s not in ('+'+str(n),):raise ValueError(label+' must be a whole number')
+    if minimum is not None and n<minimum:raise ValueError(f'{label} must be at least {minimum}')
+    return n
+def day(value):
+    try:return date.fromisoformat(str(value)).isoformat()
+    except ValueError:raise ValueError('Use a valid YYYY-MM-DD date') from None
+def connect(path):
+    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    db=sqlite3.connect(path,timeout=30);db.row_factory=sqlite3.Row
+    db.executescript(SCHEMA)
+    return db
+def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False)
+
+def save_product(db,value):
+    sku,name,unit=(text(value.get(k)) for k in ('sku','name','unit'))
+    if not sku or not name or not unit:raise ValueError('SKU, product name and stock unit are required')
+    level=integer(value.get('reorder_level',0),'Reorder level',0)
+    with db:
+        if value.get('id'):
+            old=db.execute('SELECT * FROM products WHERE id=?',(value['id'],)).fetchone()
+            if not old:raise ValueError('Unknown product')
+            if old['sku']!=sku:raise ValueError('Master SKU cannot be changed after creation')
+            if old['unit']!=unit and db.execute('SELECT 1 FROM movements WHERE product_id=?',(old['id'],)).fetchone():
+                raise ValueError('Stock unit cannot change after stock movements; create a separate product for a different unit')
+            db.execute('UPDATE products SET name=?,unit=?,notes=?,reorder_level=? WHERE id=?',(name,unit,text(value.get('notes')),level,old['id']))
+            return old['id']
+        if db.execute('SELECT 1 FROM products WHERE sku=?',(sku,)).fetchone():raise ValueError('Master SKU already exists')
+        return db.execute('INSERT INTO products(sku,name,unit,notes,reorder_level) VALUES (?,?,?,?,?)',(sku,name,unit,text(value.get('notes')),level)).lastrowid
+
+def save_listing(db,value):
+    account,sku=text(value.get('account_id')),text(value.get('seller_sku'))
+    if not db.execute('SELECT 1 FROM accounts WHERE id=?',(account,)).fetchone():raise ValueError('Choose a selling account')
+    if not sku:raise ValueError('Marketplace SKU is required')
+    components=value.get('components')
+    if not isinstance(components,list) or not components:raise ValueError('Add at least one stock component')
+    checked={}
+    for c in components:
+        pid=integer(c.get('product_id'),'Product ID',1);units=integer(c.get('units'),'Units per listing',1)
+        if pid in checked:raise ValueError('Each component product must appear only once')
+        if not db.execute('SELECT 1 FROM products WHERE id=?',(pid,)).fetchone():raise ValueError('Unknown component product')
+        checked[pid]=units
+    with db:
+        old=db.execute('SELECT id FROM listings WHERE account_id=? AND seller_sku=?',(account,sku)).fetchone()
+        if old:
+            lid=old['id'];db.execute('UPDATE listings SET title=? WHERE id=?',(text(value.get('title')),lid))
+            db.execute('DELETE FROM components WHERE listing_id=?',(lid,))
+        else:lid=db.execute('INSERT INTO listings(account_id,seller_sku,title) VALUES (?,?,?)',(account,sku,text(value.get('title')))).lastrowid
+        for pid,units in checked.items():db.execute('INSERT INTO components VALUES (?,?,?)',(lid,pid,units))
+    return lid
+
+def post_stock(db,value):
+    """One append-only document; serialize writers and reject historical negatives."""
+    request=text(value.get('request_id'))
+    if not request or len(request)>100:raise ValueError('A request ID is required')
+    fingerprint=hashlib.sha256(canonical(value).encode()).hexdigest()
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        old=db.execute('SELECT id,fingerprint FROM documents WHERE request_id=?',(request,)).fetchone()
+        if old:
+            if old['fingerprint']!=fingerprint:raise ValueError('This request ID was already used for different data')
+            db.rollback();return dict(id=old['id'],duplicate=True)
+        kind=text(value.get('kind'));when=day(value.get('occurred_on'))
+        if when>today():raise ValueError('Future stock movements are not allowed')
+        reference=text(value.get('reference'));notes=text(value.get('notes'))
+        if not reference:raise ValueError('A unique delivery, order or adjustment reference is required')
+        if kind not in ('opening','receipt','dispatch','return','damage','writeoff','adjustment','reversal'):
+            raise ValueError('Unknown stock movement')
+        if kind in ('damage','writeoff','adjustment','reversal') and not notes:raise ValueError('Give a reason for this stock change')
+        scope='warehouse';lines=[];reversal=None;frozen=dict(value)
+        if kind=='reversal':
+            reversal=text(value.get('reversal_of'));original=db.execute('SELECT * FROM documents WHERE id=?',(reversal,)).fetchone()
+            if not original or original['kind']=='reversal':raise ValueError('Choose an original stock document')
+            if when<original['occurred_on']:raise ValueError('Reversal cannot precede the original document')
+            if db.execute('SELECT 1 FROM documents WHERE reversal_of=?',(reversal,)).fetchone():raise ValueError('This document was already reversed')
+            scope=original['scope']
+            lines=[(r['product_id'],r['bucket'],-r['quantity']) for r in db.execute('SELECT * FROM movements WHERE document_id=?',(reversal,))]
+        elif kind=='dispatch':
+            lid=integer(value.get('listing_id'),'Listing ID',1);qty=integer(value.get('quantity'),'Listing quantity',1)
+            listing=db.execute('SELECT * FROM listings WHERE id=?',(lid,)).fetchone()
+            if not listing:raise ValueError('Choose a mapped marketplace listing')
+            scope=listing['account_id']
+            lines=[(r['product_id'],'sellable',-r['units']*qty) for r in db.execute('SELECT * FROM components WHERE listing_id=?',(lid,))]
+            if not lines:raise ValueError('Listing has no stock components')
+            frozen['listing_snapshot']=dict(listing);frozen['components']=[dict(product_id=p,units=-n//qty) for p,b,n in lines]
+        else:
+            items=value.get('items')
+            if not isinstance(items,list) or not items:raise ValueError('Add at least one stock line')
+            seen=set()
+            for item in items:
+                pid=integer(item.get('product_id'),'Product ID',1)
+                if not db.execute('SELECT 1 FROM products WHERE id=?',(pid,)).fetchone():raise ValueError('Unknown product')
+                qty=integer(item.get('quantity'),'Quantity',None if kind=='adjustment' else 1)
+                if qty==0:raise ValueError('Quantity must not be zero')
+                bucket=text(item.get('bucket') or 'sellable')
+                if bucket not in ('sellable','damaged'):raise ValueError('Choose sellable or damaged stock')
+                key=(pid,bucket) if kind=='opening' else pid
+                if key in seen:raise ValueError('Each product/condition must appear once in an opening count; other movements allow one line per product')
+                seen.add(key)
+                if kind=='opening' and db.execute('SELECT 1 FROM movements WHERE product_id=?',(pid,)).fetchone():raise ValueError('Opening stock must be the first movement for this product; use an adjustment to correct it')
+                if kind=='damage':lines.extend([(pid,'sellable',-qty),(pid,'damaged',qty)])
+                elif kind=='writeoff':lines.append((pid,bucket,-qty))
+                else:lines.append((pid,bucket,qty))
+        if db.execute('SELECT 1 FROM documents WHERE kind=? AND scope=? AND reference=?',(kind,scope,reference)).fetchone():
+            raise ValueError('This reference is already recorded for this movement and account')
+        # Check every affected product/bucket over the whole dated history, not
+        # merely today's total. A backdated deduction must not hide a shortage.
+        changes=defaultdict(int)
+        for pid,bucket,qty in lines:changes[pid,bucket]+=qty
+        for (pid,bucket),delta in changes.items():
+            history=defaultdict(int)
+            for r in db.execute('SELECT d.occurred_on,SUM(m.quantity) AS n FROM movements m JOIN documents d ON d.id=m.document_id WHERE m.product_id=? AND m.bucket=? GROUP BY d.occurred_on',(pid,bucket)):
+                history[r['occurred_on']]+=r['n']
+            history[when]+=delta;balance=0
+            for dated,n in sorted(history.items()):
+                balance+=n
+                if balance<0:
+                    sku=db.execute('SELECT sku FROM products WHERE id=?',(pid,)).fetchone()['sku']
+                    raise ValueError(f'{sku}: insufficient {bucket} stock on {dated}; no lines were saved')
+        did=str(uuid.uuid4())
+        db.execute('INSERT INTO documents(id,request_id,fingerprint,kind,scope,reference,occurred_on,notes,payload,reversal_of) VALUES (?,?,?,?,?,?,?,?,?,?)',(did,request,fingerprint,kind,scope,reference,when,notes,canonical(frozen),reversal))
+        for pid,bucket,qty in lines:db.execute('INSERT INTO movements(document_id,product_id,bucket,quantity) VALUES (?,?,?,?)',(did,pid,bucket,qty))
+        if kind=='opening':
+            for pid in {p for p,b,n in lines}:db.execute('INSERT INTO openings VALUES (?,?)',(pid,did))
+        db.commit();return dict(id=did,duplicate=False)
+    except Exception:
+        db.rollback();raise
+
+def snapshot(db,on=None):
+    on=day(on or today());products=[dict(r) for r in db.execute('SELECT * FROM products ORDER BY sku')]
+    counts=defaultdict(lambda:dict(sellable=0,damaged=0))
+    for r in db.execute('SELECT m.product_id,m.bucket,SUM(m.quantity) n FROM movements m JOIN documents d ON d.id=m.document_id WHERE d.occurred_on<=? GROUP BY m.product_id,m.bucket',(on,)):
+        counts[r['product_id']][r['bucket']]=r['n']
+    for p in products:p.update(counts[p['id']]);p['low_stock']=p['sellable']<=p['reorder_level']
+    listings=[]
+    for row in db.execute('SELECT l.*,a.name account_name,a.marketplace FROM listings l JOIN accounts a ON a.id=l.account_id ORDER BY a.marketplace,l.seller_sku'):
+        r=dict(row);r['components']=[dict(c) for c in db.execute('SELECT c.*,p.sku,p.name,p.unit FROM components c JOIN products p ON p.id=c.product_id WHERE listing_id=? ORDER BY p.sku',(r['id'],))]
+        r['can_fulfil']=min((counts[c['product_id']]['sellable']//c['units'] for c in r['components']),default=0)
+        listings.append(r)
+    documents=[]
+    for row in db.execute('SELECT d.*,(SELECT id FROM documents r WHERE r.reversal_of=d.id) reversed_by FROM documents d WHERE occurred_on<=? ORDER BY occurred_on DESC,created_at DESC,id DESC LIMIT 300',(on,)):
+        r=dict(row);r.pop('fingerprint');r['payload']=json.loads(r['payload']);r['lines']=[dict(l) for l in db.execute('SELECT m.*,p.sku,p.unit FROM movements m JOIN products p ON p.id=m.product_id WHERE document_id=?',(r['id'],))];documents.append(r)
+    return dict(as_of=on,products=products,listings=listings,accounts=[dict(r) for r in db.execute('SELECT * FROM accounts ORDER BY marketplace,name')],documents=documents,
+        totals=dict(products=len(products),sellable=sum(p['sellable'] for p in products),damaged=sum(p['damaged'] for p in products),low_stock=sum(p['low_stock'] for p in products)))
+
+def sync_accounts(db,root):
+    with db:
+        for platform in ('amazon','flipkart','meesho'):
+            for account in read_accounts(root,platform):
+                db.execute('INSERT INTO accounts(id,marketplace,name) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',(account['id'],platform,platform.title()+' · '+account['name']))
+
+
+def marketplace_candidates(root):
+    queries={'flipkart':('fk_products','sku','title'),'amazon':('products','sku','sku'),'meesho':('products','sku','display_sku')}
+    rows=[];errors=[]
+    for platform,(table,sku,title) in queries.items():
+        try:
+            for account in read_accounts(root,platform):
+                path=account['path']
+                if not path.exists():continue
+                db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)
+                try:
+                    for r in db.execute(f'SELECT {sku},{title} FROM {table} ORDER BY {sku}'):
+                        rows.append(dict(account_id=account['id'],account_name=account['name'],marketplace=platform,seller_sku=r[0],title=r[1]))
+                finally:db.close()
+        except sqlite3.Error:errors.append(platform+': source catalogue could not be read')
+    return dict(rows=rows,errors=errors)
+
+def export_stock(db,on=None):
+    out=io.StringIO(newline='');writer=csv.writer(out);writer.writerow(['master_sku','name','stock_unit','sellable','damaged','reorder_level','as_of'])
+    snap=snapshot(db,on)
+    for p in snap['products']:
+        values=[p['sku'],p['name'],p['unit'],p['sellable'],p['damaged'],p['reorder_level'],snap['as_of']]
+        writer.writerow(["'"+v if isinstance(v,str) and v.startswith(('=','+','-','@','\t','\r')) else v for v in values])
+    return out.getvalue().encode('utf-8-sig')

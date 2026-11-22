@@ -15,6 +15,10 @@ from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from selling_accounts import Accounts
+from data_paths import database,check_default
 
 from recon.database import connect
 from recon.engine import report, products, save_products, save_settings, save_recovery, order_detail, create_product, set_product_disabled
@@ -31,6 +35,7 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
         validate_credentials(dict(username=username, password=password))
     with connect(db_path) as db:
         pass
+    accounts=Accounts(db_path,'meesho')
     pending, pending_lock = {}, threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -83,7 +88,17 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                 query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
                 query['skus'] = parse_qs(parsed.query).get('skus', [])
                 path = parsed.path
-                with connect(db_path) as db:
+                if path == '/api/accounts':
+                    self.send(accounts.list()); return
+                if path == '/api/accounts/backup':
+                    self.send(accounts.archive(),content_type='application/zip',filename='meesho-all-accounts.zip');return
+                if path in ('/', '/app.js', '/style.css', '/account-panel.js', '/account-panel.css'):
+                    filename={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/account-panel.js':'account-panel.js','/account-panel.css':'account-panel.css'}[path]
+                    mime='text/html' if path=='/' else 'text/javascript' if path.endswith('.js') else 'text/css'
+                    target=ROOT.parent/filename if filename.startswith('account-panel.') else ROOT/'static'/filename
+                    self.send(target.read_bytes(),content_type=mime+'; charset=utf-8');return
+                account,account_db=accounts.request(self.headers,query)
+                with connect(account_db) as db:
                     if path == '/api/report':
                         self.send(report(db, **{k: v for k, v in query.items() if k in ('start', 'end', 'as_of', 'mode', 'sku', 'skus')}))
                     elif path == '/api/team/status':
@@ -102,7 +117,7 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                             with closing(sqlite3.connect(dest)) as target:
                                 db.backup(target)
                             data = dest.read_bytes()
-                        self.send(data, content_type='application/octet-stream', filename=f'meesho-backup-{date.today()}.sqlite3')
+                        self.send(data, content_type='application/octet-stream', filename=f'{account}-backup-{date.today()}.sqlite3')
                     elif path == '/api/export':
                         result = report(db, **{k: v for k, v in query.items() if k in ('start', 'end', 'as_of', 'mode', 'sku', 'skus')})
                         out = io.StringIO()
@@ -125,11 +140,7 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                                     v = "'" + v
                                 clean[k] = v
                             writer.writerow(clean)
-                        self.send(('\ufeff' + out.getvalue()).encode(), content_type='text/csv; charset=utf-8', filename='orders-financial-detail.csv')
-                    elif path in ('/', '/app.js', '/style.css'):
-                        filename = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}[path]
-                        mime = {'/': 'text/html', '/app.js': 'text/javascript', '/style.css': 'text/css'}[path]
-                        self.send((ROOT / 'static' / filename).read_bytes(), content_type=mime + '; charset=utf-8')
+                        self.send(('\ufeff' + out.getvalue()).encode(), content_type='text/csv; charset=utf-8', filename=f'{account}-orders-financial-detail.csv')
                     else:
                         self.send({'error': 'Not found'}, 404)
             except (ValueError, KeyError) as exc:
@@ -162,7 +173,15 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                     self.send({'stopped': True})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
                     return
-                with connect(db_path) as db:
+                account,account_db=accounts.request(self.headers,{k:v[0] for k,v in parse_qs(urlparse(self.path).query).items()})
+                if path in ('/api/accounts/create','/api/accounts/rename'):
+                    if path.endswith('/create'):
+                        def initialize(path):
+                            with closing(connect(path)):pass
+                        self.send(accounts.create(body.get('name'),initialize))
+                    else:self.send(accounts.rename(body.get('id'),body.get('name')))
+                    return
+                with connect(account_db) as db:
                     if path == '/api/import/preview':
                         payload = base64.b64decode(body['payload'], validate=True)
                         if len(payload) > 50 * 1024 * 1024:
@@ -175,13 +194,15 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                                     del pending[old]
                             if len(pending) >= 15:
                                 raise ValueError('Too many pending previews; commit existing previews first')
-                            pending[token] = (time.monotonic(), parsed)
+                            pending[token] = (time.monotonic(), parsed, account)
                         self.send(dict(preview(db, parsed), token=token))
                     elif path == '/api/import/commit':
                         with pending_lock:
                             batches = [pending[t][1] for t in body['tokens'] if t in pending]
                             if len(batches) != len(body['tokens']):
                                 raise ValueError('Preview expired; preview the files again')
+                            if any(pending[t][2]!=account for t in body['tokens']):
+                                raise ValueError('Preview belongs to another selling account; select its account or preview again')
                             results = [commit_file(db, batch) for batch in batches]
                             db.commit()
                             for token in body['tokens']:
@@ -222,11 +243,12 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8765)
-    parser.add_argument('--db', default=str(ROOT / 'data' / 'meesho.sqlite3'))
+    parser.add_argument('--db', default=str(database('meesho')))
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--team-config', type=Path, help='Local JSON file containing username and password')
     args = parser.parse_args()
     credentials = read_credentials(args.team_config) if args.team_config else {}
+    check_default(args.db,'meesho')
     server = make_server(args.db, args.port, host=args.host, credential_path=args.team_config, **credentials)
     print(f'Meesho Ledger running at http://127.0.0.1:{server.server_port}', flush=True)
     try:

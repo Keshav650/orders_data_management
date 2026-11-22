@@ -1,6 +1,10 @@
 # Amazon Ledger
 
-A fast, local Python application for reconciling Amazon orders, settlements, returns/RTOs, and advertising data. Data is stored locally in `data/amazon.sqlite3`.
+Multiple selling accounts are available in the sidebar. Existing records remain
+in Main account; new accounts start empty. Save edits before switching. See
+[account storage and backup instructions](../MULTI_ACCOUNT.md).
+
+A fast, local Python application for reconciling Amazon orders, settlements, returns/RTOs, and advertising data. Working databases now use the central local root described in [DATA_STORAGE.md](../DATA_STORAGE.md).
 
 Double-click **start.bat** to start the application on port **8775** (http://127.0.0.1:8775).
 

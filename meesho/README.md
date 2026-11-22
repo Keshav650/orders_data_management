@@ -1,12 +1,16 @@
 # Meesho Ledger
 
+Select a selling account in the sidebar. Existing data remains in Main account;
+additional accounts have separate databases. See [account and backup details](../MULTI_ACCOUNT.md).
+
 A local Python application for importing Meesho order CSVs, payment ZIPs/XLSX,
-and a two-column product cost workbook. Data is stored in `data/meesho.sqlite3`.
+and a two-column product cost workbook. Working databases use the central root
+described in [DATA_STORAGE.md](../DATA_STORAGE.md).
 Double-click **start.bat** to start the password-protected team web application
 on port **8766**. It reuses an already running team server and opens the browser.
 The startup window displays the local-network addresses and the saved login.
 The username and password remain unchanged across restarts; keep
-`data/team-access.json` to retain them. Everyone uses one shared database.
+`data/team-access.json` to retain them. Team users share the selected selling account's database.
 
 See [TEAM_SETUP.md](TEAM_SETUP.md) for the one-time firewall setup and team access.
 Teammates can upload files from their own PCs and update costs in their browsers.
@@ -135,7 +139,7 @@ not a guarantee of complete statements. Import additional months as received.
 
 Use **Download database backup** in the sidebar. This creates a consistent
 SQLite backup including original imported files, cost versions, and settings.
-To restore, stop the app and replace `data/meesho.sqlite3` with that backup.
+To restore, stop the local and team apps and restore the selected central account database using [DATA_STORAGE.md](../DATA_STORAGE.md).
 Keep backups outside this project. Do not run two app instances against
 different copies of a cloud-synced database at the same time.
 

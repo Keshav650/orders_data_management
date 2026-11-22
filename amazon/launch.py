@@ -17,7 +17,7 @@ HTTP = build_opener(ProxyHandler({}))
 
 def ready():
     try:
-        with HTTP.open(URL + '/api/imports', timeout=1) as response:
+        with HTTP.open(URL + '/api/accounts', timeout=3) as response:
             if not isinstance(json.load(response), list):
                 return False
         with HTTP.open(URL + '/', timeout=1) as response:

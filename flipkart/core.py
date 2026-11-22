@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -75,7 +76,7 @@ def norm(value):
 def return_category(value):
     """Classify only an explicit financial return type, never guess from RETURNED."""
     label=norm(value)
-    if label in ('logisticsreturn','rto','returntoorigin'):
+    if label in ('logisticsreturn','courierreturn','rto','returntoorigin'):
         return 'RTO'
     if label in ('customerreturn','rvp','reversepickup'):
         return 'RVP'
@@ -114,7 +115,14 @@ def connect(path):
       PRIMARY KEY(item_id,effective_on));
     CREATE TABLE IF NOT EXISTS fk_customer_details(item_id TEXT PRIMARY KEY,details TEXT,import_id INTEGER REFERENCES file_imports(id));
     CREATE TABLE IF NOT EXISTS fk_payment_reviews(item_id TEXT PRIMARY KEY,fingerprint TEXT,status TEXT,notes TEXT,effective_on TEXT);
+    CREATE TABLE IF NOT EXISTS fk_payment_review_history(item_id TEXT,effective_on TEXT,fingerprint TEXT,status TEXT,notes TEXT,
+      PRIMARY KEY(item_id,effective_on));
+    INSERT OR IGNORE INTO fk_payment_review_history(item_id,effective_on,fingerprint,status,notes)
+      SELECT item_id,effective_on,fingerprint,status,notes FROM fk_payment_reviews;
     CREATE TABLE IF NOT EXISTS fk_status_corrections(item_id TEXT,effective_on TEXT,status TEXT,delivered_on TEXT,notes TEXT,source_import_id INTEGER,PRIMARY KEY(item_id,effective_on));
+    CREATE TABLE IF NOT EXISTS fk_return_reports(return_id TEXT,item_id TEXT,import_id INTEGER REFERENCES file_imports(id),record TEXT,
+      PRIMARY KEY(return_id,import_id));
+    CREATE INDEX IF NOT EXISTS return_report_item ON fk_return_reports(item_id);
     CREATE INDEX IF NOT EXISTS tx_item_date ON transactions(item_id,paid_on);
     CREATE INDEX IF NOT EXISTS order_date ON fk_orders(ordered_on);
     ''')
@@ -158,6 +166,8 @@ def field(row, cols, *names, default=''):
 def header_index(rows):
     for i, row in enumerate(rows[:15]):
         c = columns(row)
+        if {'returnid','orderitemid','returnstatus'}<=c.keys():
+            return i
         if 'orderitemid' in c and ('orderitemstatus' in c or 'orderstate' in c or 'neftid' in c or 'paymentdate' in c):
             return i
         if 'neftid' in c and any(k.startswith('settlementvalue') for k in c):
@@ -166,7 +176,7 @@ def header_index(rows):
 
 def parse_file(name, payload):
     sheets = tables(name, payload)
-    orders, transactions, errors, warnings, counts = [], [], [], [], {}
+    orders, transactions, returns, errors, warnings, counts = [], [], [], [], [], {}
     summary_net = None
     duration = ''
     for sn, rows in sheets.items():
@@ -188,6 +198,7 @@ def parse_file(name, payload):
         cols=columns(headers)
         enriched='orderstate' in cols and 'orderedon' in cols
         is_order='orderitemstatus' in cols or enriched
+        is_return={'returnid','orderitemid','returnstatus'}<=cols.keys()
         counts[sn]=0
         get=lambda row,*names,default='': field(row,cols,*names,default=default)
         for rn,row in enumerate(rows[hi+1:],hi+2):
@@ -198,7 +209,34 @@ def parse_file(name, payload):
                 continue
             try:
                 raw={f'{i+1}: {text(h)}':text(row[i]) if i<len(row) else '' for i,h in enumerate(headers) if text(h)}
-                if is_order:
+                if is_return:
+                    iid=item_id(get(row,'order_item_id'))
+                    rid=clean(item_id(get(row,'return_id')),'RI:')
+                    sku=sku_id(get(row,'sku'))
+                    if not iid or not rid or not sku:
+                        raise ValueError('Return ID, order item ID and SKU are required')
+                    q=Decimal(text(get(row,'quantity')))
+                    if not q.is_finite() or q<=0 or q!=int(q):
+                        raise ValueError('Return quantity must be a positive whole number')
+                    status=norm(get(row,'return_status'))
+                    if not status:raise ValueError('Return status is missing')
+                    approved=day(get(row,'return_approval_date','return_requested_date'),True)
+                    if not approved:approved=day(get(row,'return_requested_date'))
+                    completed=day(get(row,'return_completion_date'),True)
+                    cancelled=day(get(row,'return_cancellation_date'),True)
+                    if status=='completed' and not completed:raise ValueError('Completed return needs a completion date')
+                    if status=='cancelled' and not cancelled:raise ValueError('Cancelled return needs a cancellation date')
+                    if any(d and d<approved for d in (completed,cancelled)):
+                        raise ValueError('Return completion/cancellation cannot precede approval')
+                    returns.append(dict(return_id=rid,item_id=iid,sku=sku,quantity=int(q),status=status,
+                        approved_on=approved,completed_on=completed,cancelled_on=cancelled,
+                        category=return_category(get(row,'return_type')) or 'Unclassified',
+                        completion_type=text(get(row,'return_completion_type')),
+                        result=text(get(row,'return_result')),reason=text(get(row,'return_reason')),
+                        condition=text(get(row,'final_condition_of_returned_product')),
+                        tracking=clean(get(row,'reverse_logistics_tracking_id'),'RTr:'),
+                        raw=raw,source_sheet=sn,row_no=rn))
+                elif is_order:
                     iid,sku=item_id(get(row,'order_item_id')),sku_id(get(row,'sku'))
                     if not iid or not sku:
                         raise ValueError('Missing order item ID or SKU')
@@ -246,10 +284,14 @@ def parse_file(name, payload):
                 counts[sn]+=1
             except (ValueError,InvalidOperation,IndexError) as exc:
                 errors.append(f'{sn}, row {rn}: {exc}')
-    if orders and transactions:
-        errors.append('Orders and settlements must be imported from separate files')
-    if not orders and not transactions:
+    if sum(bool(rows) for rows in (orders,transactions,returns))>1:
+        errors.append('Orders, settlements and returns must be imported from separate files')
+    if not orders and not transactions and not returns:
         errors.append('No recognized data rows found')
+    if len({r['return_id'] for r in returns})!=len(returns):
+        errors.append('Repeated Return IDs in report; review the source file')
+    if returns:
+        warnings.append('Return reports add dated logistics evidence, not cash or sellable stock. Import snapshots oldest first; export timestamps are absent. Quantity and SKU discrepancies stay in review; unmatched returns are retained without inventing orders.')
     repeated=[k for k,v in Counter(r['item_id'] for r in orders).items() if v>1]
     if repeated:
         errors.append('Repeated order item IDs in report: '+', '.join(repeated[:5]))
@@ -271,15 +313,33 @@ def parse_file(name, payload):
         warnings.append('Identical order financial rows are counted once across overlapping files even if the NEFT reference or return status changes. Different dates, amounts or financial breakdowns remain distinct; review corrections. Account-level entries retain their references.')
     if any(r.get('enriched') for r in orders):
         warnings.append('Customer/invoice CSV: adds address details and updates statuses. Existing delivery, return and cancellation details are preserved. Import snapshots oldest first; this file has no export timestamp to establish freshness. Existing SKU labels and costs are retained when spelling differs.')
-    return dict(name=name,kind='orders_details' if any(r.get('enriched') for r in orders) else 'orders' if orders else 'payments',orders=orders,transactions=transactions,
+    return dict(name=name,kind='returns' if returns else 'orders_details' if any(r.get('enriched') for r in orders) else 'orders' if orders else 'payments',orders=orders,transactions=transactions,returns=returns,
         errors=errors,warnings=warnings,sheets=counts,duration=duration,net=imported_net,
         summary_net=summary_net,summary_delta=delta,digest=hashlib.sha256(payload).hexdigest())
 
-def preview(result):
-    return {k:v for k,v in result.items() if k not in ('orders','transactions')}|dict(
+def return_import_checks(db,records):
+    checks=[]
+    for r in records:
+        order=db.execute('SELECT sku,quantity,ordered_on FROM fk_orders WHERE item_id=?',(r['item_id'],)).fetchone()
+        issues=[]
+        if not order:issues.append('Order report missing')
+        else:
+            if r['sku']!=order['sku']:issues.append('Return report SKU differs from order')
+            if r['quantity']!=order['quantity']:issues.append('Return report quantity differs from order')
+            if r['approved_on']<order['ordered_on']:issues.append('Return report date precedes order')
+        if issues:checks.append(dict(return_id=r['return_id'],item_id=r['item_id'],issues=issues))
+    return checks
+
+
+def preview(result,db=None):
+    out={k:v for k,v in result.items() if k not in ('orders','transactions','returns')}|dict(
+        return_count=len(result.get('returns',[])),
         order_count=len(result['orders']),transaction_count=len(result['transactions']),
         sample_orders=[{k:v for k,v in r.items() if k not in ('raw','customer')} for r in result['orders'][:3]],
         sample_transactions=[{k:v for k,v in r.items() if k not in ('raw','components')} for r in result['transactions'][:3]])
+    if db is not None and result.get('returns'):
+        out['return_checks']=return_import_checks(db,result['returns'])
+    return out
 
 def commit_file(db,result,payload):
     if result['errors']:
@@ -290,6 +350,12 @@ def commit_file(db,result,payload):
     with db:
         fid=db.execute('INSERT INTO file_imports(name,digest,kind,payload) VALUES (?,?,?,?)',
             (result['name'],result['digest'],result['kind'],payload)).lastrowid
+        for r in result.get('returns',[]):
+            old=db.execute('SELECT item_id FROM fk_return_reports WHERE return_id=? LIMIT 1',(r['return_id'],)).fetchone()
+            if old and old['item_id']!=r['item_id']:
+                raise ValueError('Return ID belongs to a different order item: '+r['return_id'])
+            db.execute('INSERT INTO fk_return_reports VALUES (?,?,?,?)',(r['return_id'],r['item_id'],fid,json.dumps(r,ensure_ascii=False)))
+            added+=not bool(old);updated+=bool(old)
         for r in result['orders']:
             r=dict(r)
             source_raw=json.dumps(r['raw'],ensure_ascii=False)
@@ -328,7 +394,7 @@ def commit_file(db,result,payload):
             db.execute('INSERT OR IGNORE INTO transaction_sources VALUES (?,?,?,?)',(r['identity'],fid,r['source_sheet'],r['row_no']))
             if r['sku']:
                 db.execute('INSERT OR IGNORE INTO fk_products(sku,title) VALUES (?,?)',(r['sku'],''))
-        info=preview(result)|dict(added=added,updated=updated,skipped=skipped)
+        info=preview(result,db)|dict(added=added,updated=updated,skipped=skipped)
         db.execute('UPDATE file_imports SET summary=? WHERE id=?',(json.dumps(info),fid))
     return info
 
@@ -341,7 +407,7 @@ def products(db,on=None):
             effective_on=c['effective_on'] if c else '',history=[dict(h) for h in db.execute('SELECT * FROM fk_costs WHERE sku=? ORDER BY effective_on DESC',(r['sku'],))]))
     return out
 
-def save_product(db,value):
+def save_product(db,value,_commit=True):
     sku=sku_id(value.get('sku'))
     if not db.execute('SELECT 1 FROM fk_products WHERE sku=?',(sku,)).fetchone():
         raise ValueError('Unknown SKU')
@@ -358,9 +424,27 @@ def save_product(db,value):
     if any(v is not None and v<0 for v in (purchase,packaging)):
         raise ValueError('Costs cannot be negative')
     effective=day(value.get('effective_on') or '0001-01-01')
-    with db:
+    with db if _commit else nullcontext():
         db.execute('UPDATE fk_products SET policy=?,return_days=? WHERE sku=?',(policy,days,sku))
         db.execute('INSERT OR REPLACE INTO fk_costs VALUES (?,?,?,?)',(sku,effective,purchase,packaging))
+
+def save_products(db,values):
+    if not isinstance(values,list) or not values:
+        raise ValueError('Provide at least one changed product')
+    seen=set()
+    with db:
+        for value in values:
+            if not isinstance(value,dict):
+                raise ValueError('Invalid product update')
+            sku=sku_id(value.get('sku'))
+            if sku in seen:
+                raise ValueError('Repeated SKU in update: '+sku)
+            seen.add(sku)
+            try:
+                save_product(db,value,_commit=False)
+            except (ValueError,TypeError) as exc:
+                raise ValueError(f'{sku}: {exc}') from None
+    return len(values)
 
 def save_manual_return(db,value):
     iid=item_id(value['item_id'])
@@ -376,11 +460,13 @@ def save_manual_return(db,value):
 
 def save_recovery(db,value):
     iid=item_id(value['item_id'])
-    order=db.execute('SELECT quantity FROM fk_orders WHERE item_id=?',(iid,)).fetchone()
+    order=db.execute('SELECT quantity,ordered_on FROM fk_orders WHERE item_id=?',(iid,)).fetchone()
     if not order:
         raise ValueError('Unknown order item')
     if 'sellable_units' in value:
         effective=day(value.get('effective_on') or today())
+        if effective<order['ordered_on']:
+            raise ValueError('Inspection date cannot precede the order date')
         counts=[int(value.get(k,0) or 0) for k in ('sellable_units','damaged_units','missing_units','wrong_units')]
         if any(n<0 for n in counts) or sum(counts)>order['quantity']:
             raise ValueError('Inspected units must be non-negative and cannot exceed order quantity')
@@ -401,9 +487,13 @@ def save_recovery(db,value):
     quantity=int(value.get('quantity',order['quantity']))
     if not 0<=quantity<=order['quantity'] or (state=='sellable' and quantity==0):
         raise ValueError('Recovered units must be between 1 and the order quantity for sellable returns')
-    with db:
-        db.execute('INSERT OR REPLACE INTO fk_recovery VALUES (?,?,?,?)',(iid,effective,state,quantity))
-        db.execute('DELETE FROM fk_return_inspections WHERE item_id=? AND effective_on=?',(iid,effective))
+    # Route legacy callers through the same validation and inspection record.
+    if db.execute('SELECT 1 FROM fk_return_inspections WHERE item_id=? AND effective_on=?',(iid,effective)).fetchone():
+        raise ValueError('An inspection already exists for this date. Update the inspection form to preserve its evidence.')
+    counts=dict(sellable_units=0,damaged_units=0,missing_units=0,wrong_units=0)
+    if state!='unconfirmed':
+        counts[{'sellable':'sellable_units','damaged':'damaged_units','lost':'missing_units'}[state]]=quantity
+    save_recovery(db,dict(value,**counts))
 
 def offer_details(payments):
     totals={k:None for k in ('offer_total','offer_my_share','offer_adjustments')}
@@ -516,6 +606,7 @@ def save_payment_review(db,value):
         raise ValueError('Payments changed. Reopen this order before reviewing.')
     with db:
         db.execute('INSERT OR REPLACE INTO fk_payment_reviews VALUES (?,?,?,?,?)',(iid,fingerprint,status,text(value.get('notes')),effective))
+        db.execute('INSERT OR REPLACE INTO fk_payment_review_history VALUES (?,?,?,?,?)',(iid,effective,fingerprint,status,text(value.get('notes'))))
 
 
 def tracking_details(raw):
@@ -614,7 +705,24 @@ def sku_summary(rows):
     return result
 
 
-def report(db,start='',end='',as_of=None,sku=''):
+def return_reports(db,as_of):
+    """Latest snapshot per Return ID, projected through dated lifecycle events."""
+    latest={}
+    for row in db.execute('SELECT r.*,i.name AS source FROM fk_return_reports r JOIN file_imports i ON i.id=r.import_id ORDER BY r.import_id'):
+        latest[row['return_id']]=json.loads(row['record'])|dict(import_id=row['import_id'],source=row['source'])
+    out=[]
+    for row in latest.values():
+        if row['approved_on']>as_of:continue
+        phase=row['status']
+        if phase in ('completed','cancelled'):phase='init'
+        events=[(row['completed_on'],'completed'),(row['cancelled_on'],'cancelled')]
+        events=[e for e in events if e[0] and e[0]<=as_of]
+        if events:phase=max(events)[1]
+        out.append(row|dict(phase=phase,received=phase=='completed' and norm(row['completion_type'])=='delivered'))
+    return out
+
+
+def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None):
     as_of=day(as_of or today())
     start=day(start) if start else '0001-01-01'
     end=day(end) if end else as_of
@@ -627,7 +735,24 @@ def report(db,start='',end='',as_of=None,sku=''):
         costs[r['sku']].append(dict(r))
     recoveries={r['item_id']:dict(r) for r in db.execute('SELECT * FROM fk_recovery WHERE effective_on<=? ORDER BY effective_on',(as_of,))}
     manual_returns={r['item_id']:dict(r) for r in db.execute('SELECT * FROM fk_manual_returns WHERE effective_on<=? ORDER BY effective_on',(as_of,))}
-    unique_tx,duplicate_tx=reconciled_transactions(db)
+    unique_tx,duplicate_tx=_transactions if _transactions is not None else reconciled_transactions(db)
+    duplicate_counts=Counter(r['item_id'] for r in duplicate_tx if r['paid_on'] and r['paid_on']<=as_of)
+    corrections={r['item_id']:dict(r) for r in db.execute('SELECT * FROM fk_status_corrections WHERE effective_on<=? ORDER BY effective_on',(as_of,))}
+    reviews={r['item_id']:dict(r) for r in db.execute('SELECT * FROM fk_payment_review_history WHERE effective_on<=? ORDER BY effective_on',(as_of,))}
+    inspections={(r['item_id'],r['effective_on']):dict(r) for r in db.execute('SELECT * FROM fk_return_inspections WHERE effective_on<=?',(as_of,))}
+    logistics=defaultdict(list)
+    return_exceptions=[]
+    order_identities={r['item_id']:dict(r) for r in db.execute('SELECT item_id,sku,quantity,ordered_on FROM fk_orders')}
+    for r in return_reports(db,as_of):
+        order=order_identities.get(r['item_id'])
+        mismatch=[]
+        if order:
+            if r['sku']!=order['sku']:mismatch.append('Return report SKU differs from order')
+            if r['quantity']!=order['quantity']:mismatch.append('Return report quantity differs from order')
+            if r['approved_on']<order['ordered_on']:mismatch.append('Return report date precedes order')
+        else:mismatch.append('Order report missing')
+        if mismatch:return_exceptions.append({k:r[k] for k in ('return_id','item_id','sku','quantity','phase','source')}|dict(issues=mismatch))
+        logistics[r['item_id']].append(r|dict(issues=mismatch))
     tx=[r for r in unique_tx if r['paid_on'] and r['paid_on']<=as_of]
     grouped=defaultdict(list)
     for r in tx:
@@ -635,21 +760,29 @@ def report(db,start='',end='',as_of=None,sku=''):
             grouped[r['item_id']].append(r)
     rows=[]
     reasons=Counter()
-    for record in db.execute('SELECT * FROM fk_orders WHERE ordered_on BETWEEN ? AND ? ORDER BY ordered_on DESC,item_id',(start,end)):
+    order_sql='SELECT * FROM fk_orders WHERE ordered_on BETWEEN ? AND ?'
+    order_args=[start,end]
+    if _item_id is not None:
+        order_sql+=' AND item_id=?';order_args.append(_item_id)
+    for record in db.execute(order_sql+' ORDER BY ordered_on DESC,item_id',order_args):
         o=dict(record)
         reported_status=o['status']
-        correction_row=db.execute('SELECT * FROM fk_status_corrections WHERE item_id=? AND effective_on<=? ORDER BY effective_on DESC LIMIT 1',(o['item_id'],as_of)).fetchone()
-        correction=dict(correction_row) if correction_row else None
+        correction=corrections.get(o['item_id'])
         correction_applies=bool(correction and correction['status'] and correction['source_import_id']==o['import_id'])
         if correction_applies:
             o['status']=correction['status']
             if correction['status']=='DELIVERED' and correction['delivered_on']:o['delivered_on']=correction['delivered_on']
+        return_records=logistics.get(o['item_id'],[])
+        active_returns=[r for r in return_records if r['phase']!='cancelled']
+        valid_returns=[r for r in active_returns if not r['issues']]
+        logistics_completed=bool(valid_returns) and len(valid_returns)==len(active_returns) and all(r['phase']=='completed' for r in valid_returns)
+        if valid_returns and len(valid_returns)==len(active_returns) and not correction_applies:
+            o['status']='RETURNED' if logistics_completed else 'RETURN_REQUESTED'
         if sku and o['sku']!=sku:
             continue
         p=grouped[o['item_id']]
         fingerprint=payment_fingerprint(p)
-        saved_review=db.execute('SELECT * FROM fk_payment_reviews WHERE item_id=?',(o['item_id'],)).fetchone()
-        payment_review=dict(saved_review) if saved_review else None
+        payment_review=reviews.get(o['item_id'])
         review_applies=bool(payment_review and payment_review['fingerprint']==fingerprint and payment_review['effective_on']<=as_of)
         payout_review=payout_reviews(p)
         policy=policies[o['sku']]
@@ -657,37 +790,57 @@ def report(db,start='',end='',as_of=None,sku=''):
         net=sum(r['net'] for r in p)
         status_return='RETURN' in o['status'] and (correction_applies or not o['return_on'] or o['return_on']<=as_of)
         ret=[r for r in p if r['return_type'] or r['refund']<0]
+        return_received=any(norm(r['return_status'])=='productdelivered' for r in ret) or bool(valid_returns) and len(valid_returns)==len(active_returns) and all(r['received'] for r in valid_returns)
         manual=manual_returns.get(o['item_id'])
         if correction_applies and o['status']=='DELIVERED':manual=None
-        returned=bool(ret) or status_return or bool(manual)
+        returned=bool(ret) or status_return or bool(manual) or bool(active_returns)
         return_kind=next((r['return_type'] for r in reversed(ret) if r['return_type']),'Order return' if status_return else '')
         categories={return_category(r['return_type']) for r in ret if return_category(r['return_type']) in ('RTO','RVP')}
+        categories.update(r['category'] for r in active_returns if r['category'] in ('RTO','RVP'))
         if manual and manual['category'] in ('RTO','RVP'):
             categories.add(manual['category'])
         category='Mixed' if len(categories)>1 else next(iter(categories)) if categories else 'Unclassified' if returned else ''
         recovery_row=recoveries.get(o['item_id'],{})
         recovery=recovery_row.get('state','unconfirmed')
         recovered_quantity=recovery_row.get('quantity',0) if recovery in ('sellable','mixed') else 0
-        inspection=db.execute('SELECT * FROM fk_return_inspections WHERE item_id=? AND effective_on=?',
-            (o['item_id'],recovery_row.get('effective_on',''))).fetchone()
+        inspection=inspections.get((o['item_id'],recovery_row.get('effective_on','')))
         inspected=dict(inspection) if inspection else dict(sellable=recovered_quantity,
             damaged=o['quantity'] if recovery=='damaged' else 0,
             missing=o['quantity'] if recovery=='lost' else 0,wrong=0,notes='',evidence='',claim_reference='',claim_status='Not filed')
         awaiting=o['quantity']-sum(inspected[k] for k in ('sellable','damaged','missing','wrong'))
-        assumed_sellable=awaiting if returned else 0
+        # Seller workflow: received goods are resellable unless an adverse
+        # inspection says otherwise. Keep the assumption separate from inspections.
+        default_resellable=returned and return_received and len(active_returns)<=1 and not any(r['issues'] for r in active_returns)
+        assumed_sellable=awaiting if default_resellable else 0
         charged_units=o['quantity']-recovered_quantity-assumed_sellable if returned else o['quantity']
         cancelled=o['status'] in ('CANCELLED','REJECTED')
         credited_sale=sum(r['sale'] for r in p if r['sale']>0)
         refunded_sale=-sum(r['refund'] for r in p)
-        cancellation_refunded=bool(cancelled and not o['dispatched_on'] and credited_sale>0 and refunded_sale==credited_sale and net<=0)
+        cancellation_refunded=bool(cancelled and not active_returns and not o['dispatched_on'] and credited_sale>0 and refunded_sale==credited_sale and net<=0)
         if cancellation_refunded:charged_units=0
         issues=[]
+        for r in return_records:
+            issues.extend(issue for issue in r['issues'] if issue not in issues)
+        if active_returns and correction_applies:
+            issues.append('Order correction conflicts with active return report')
+        if len(active_returns)>1:
+            issues.append('Multiple active Return IDs need review')
+        # An undocumented outcome code alone is not evidence of another shipment
+        # once an RTO is completed and received. Explicit replacements still block.
+        if active_returns and any(norm(r['result']) in ('replace','replacement','exchange') or
+                (norm(r['result'])!='refund' and not (r['category']=='RTO' and r['received']))
+                for r in active_returns):
+            issues.append('Return replacement or unknown outcome needs review')
+        if active_returns and any(r['category'] not in ('RTO','RVP') for r in active_returns):
+            issues.append('Return report type unconfirmed')
+        if return_records and not active_returns and status_return:
+            issues.append('Cancelled return request conflicts with order return status')
         if correction_applies and o['status']=='DELIVERED' and ret:
             issues.append('Delivered correction conflicts with return settlement')
         purchase=c['purchase'] if c else None
         packaging=c['packaging'] if c else None
         if cancellation_refunded:purchase=0;packaging=0
-        excluded=cancelled and not p
+        excluded=cancelled and not p and not active_returns
         sale_paid=any(r['sale']>0 and r['net']>0 for r in p)
         if not excluded:
             if not p:
@@ -707,7 +860,9 @@ def report(db,start='',end='',as_of=None,sku=''):
             if 'REPLACE' in o['status'] or 'EXCHANGE' in o['status']:
                 issues.append('Replacement costs need review')
             if returned:
-                if o['status']=='RETURN_REQUESTED':
+                if awaiting>assumed_sellable and not cancellation_refunded:
+                    issues.append('Return inspection incomplete')
+                if o['status']=='RETURN_REQUESTED' and not return_received and not logistics_completed:
                     issues.append('Return still requested')
             else:
                 if policy['policy']=='unknown':
@@ -717,8 +872,8 @@ def report(db,start='',end='',as_of=None,sku=''):
                         issues.append('Delivery date needed')
                     elif (date.fromisoformat(o['delivered_on'])+timedelta(days=policy['return_days'])).isoformat()>=as_of:
                         issues.append('Return window open')
-        if returned and sum(inspected[k] for k in ('sellable','damaged','missing','wrong'))==o['quantity']:
-            sale_total=sum(r['sale'] for r in p if r['sale']>0 and r['net']>0)
+        if returned:
+            sale_total=credited_sale
             refunded=-sum(r['refund'] for r in p)
             if sale_total>0 and refunded<sale_total:
                 issues.append('Return refund appears incomplete')
@@ -733,10 +888,17 @@ def report(db,start='',end='',as_of=None,sku=''):
         recognized=estimated if not blocking_issues and not excluded else None
         reasons.update(issues)
         last_return=ret[-1] if ret else None
-        rows.append({k:v for k,v in o.items() if k not in ('raw','import_id')}|tracking_details(json.loads(o['raw']))|dict(reported_status=reported_status,status_correction=correction,status_correction_applies=correction_applies,source_import_id=o['import_id'],cancellation_refunded=cancellation_refunded,net=net,
-            duplicate_payment_count=sum(r['item_id']==o['item_id'] and bool(r['paid_on']) and r['paid_on']<=as_of for r in duplicate_tx),payment_review=payment_review,payment_review_applies=review_applies,payment_fingerprint=fingerprint,payout_reviews=payout_review,payment_count=len(p),last_payment=p[-1]['paid_on'] if p else '',profit=recognized,provisional=estimated,
+        shipment=tracking_details(json.loads(o['raw']))
+        reverse_ids=sorted({r['tracking'] for r in active_returns if r['tracking']})
+        if reverse_ids:shipment['reverse_tracking_id']=' / '.join(reverse_ids)
+        logistics_status=('Return completed' if logistics_completed else 'Return active') if active_returns else ''
+        if logistics_completed:logistics_status+=' · Received' if return_received else ' · Receipt unconfirmed'
+        if any(r['issues'] for r in active_returns):logistics_status='Return data needs review'
+        rows.append({k:v for k,v in o.items() if k not in ('raw','import_id')}|shipment|dict(reported_status=reported_status,status_correction=correction,status_correction_applies=correction_applies,source_import_id=o['import_id'],cancellation_refunded=cancellation_refunded,net=net,
+            duplicate_payment_count=duplicate_counts[o['item_id']],payment_review=payment_review,payment_review_applies=review_applies,payment_fingerprint=fingerprint,payout_reviews=payout_review,payment_count=len(p),last_payment=p[-1]['paid_on'] if p else '',profit=recognized,provisional=estimated,
             purchase_total=purchase_total,packaging=packaging,policy=policy['policy'],returned=returned,
-            return_type=return_kind,return_status=last_return['return_status'] if last_return else '',
+            return_type=return_kind,return_status=logistics_status or (last_return['return_status'] if last_return else ''),return_reports=[{k:v for k,v in r.items() if k!='raw'} for r in return_records],
+            return_received=return_received,
             return_category=category,purchase_unit=purchase,cost_effective_on=c['effective_on'] if c else '',
             cost_units_charged=charged_units,assumed_sellable_units=assumed_sellable,manual_return=manual,
             recovery=recovery,recovered_quantity=recovered_quantity,issues=issues,excluded=excluded,
@@ -764,7 +926,7 @@ def report(db,start='',end='',as_of=None,sku=''):
             loss_cost=sum(r['purchase_unit']*sum(r['inspection'][k] for k in ('damaged','missing','wrong')) for r in subset if r['purchase_unit'] is not None),
             loss_cost_unknown=sum(r['purchase_unit'] is None and any(r['inspection'][k] for k in ('damaged','missing','wrong')) for r in subset),
             pending_claims=sum(r['inspection']['claim_status'] in ('Pending','Approved') for r in subset))
-    return dict(orders=rows,sku_totals=sku_summary(rows),offers=offer_summary(rows),unmatched=unmatched,account=account,undated=undated,
+    return dict(orders=rows,sku_totals=sku_summary(rows),offers=offer_summary(rows),unmatched=unmatched,account=account,undated=undated,return_report_exceptions=return_exceptions,
         settlements=[{k:v for k,v in r.items() if k not in ('raw','components')}|shipment_details.get(r['item_id'],{})|dict(return_category=return_category(r['return_type']) or ('Unclassified' if r['refund']<0 else '')) for r in tx],issues=dict(reasons),return_totals=return_totals,
         as_of=as_of,start=start,end=end,first_order=dates[0],last_order=dates[1],
         totals=dict(orders=len(rows),paid_orders=sum(bool(r['payment_count']) for r in rows),
@@ -780,9 +942,9 @@ def order_detail(db,iid,as_of=None):
     o=db.execute('SELECT * FROM fk_orders WHERE item_id=?',(item_id(iid),)).fetchone()
     if not o:
         raise ValueError('Unknown order item')
-    rows=report(db,o['ordered_on'],o['ordered_on'],as_of)['orders']
-    order=next(r for r in rows if r['item_id']==o['item_id'])
     unique_tx,duplicates=reconciled_transactions(db)
+    rows=report(db,o['ordered_on'],o['ordered_on'],as_of,_item_id=o['item_id'],_transactions=(unique_tx,duplicates))['orders']
+    order=next(r for r in rows if r['item_id']==o['item_id'])
     payments=[]
     for r in unique_tx:
         if r['item_id']!=o['item_id']:
@@ -794,5 +956,6 @@ def order_detail(db,iid,as_of=None):
         value['return_category']=return_category(value['return_type']) or ('Unclassified' if value['refund']<0 else '')
         payments.append(value)
     return dict(order=order,transactions=payments,duplicate_transactions=[r for r in duplicates if r['item_id']==o['item_id']],raw=json.loads(o['raw']),
+        return_history=[dict(r)|dict(record=json.loads(r['record'])) for r in db.execute('SELECT r.*,i.name AS source FROM fk_return_reports r JOIN file_imports i ON i.id=r.import_id WHERE r.item_id=? ORDER BY r.import_id DESC,r.return_id',(o['item_id'],))],
         inspections=[dict(r) for r in db.execute('SELECT * FROM fk_return_inspections WHERE item_id=? ORDER BY effective_on DESC',(o['item_id'],))],
         history=[dict(r) for r in db.execute('SELECT h.*,i.name AS source FROM fk_order_history h JOIN file_imports i ON i.id=h.import_id WHERE item_id=? ORDER BY h.id',(o['item_id'],))])

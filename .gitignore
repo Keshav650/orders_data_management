@@ -4,3 +4,23 @@ data/
 .venv/
 flipkart/input/*
 !flipkart/input/.gitkeep
+
+# Runtime databases, backups, credentials and downloaded business reports
+*.sqlite*
+*.db
+*.db-*
+*.log.*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+**/input/*
+!**/input/.gitkeep
+**/sample_files/
+amazon/*.csv
+amazon/*.tsv
+amazon/*.txt
+!amazon/requirements.txt
+**/team-access.json
+**/backups/

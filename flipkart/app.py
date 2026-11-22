@@ -13,11 +13,15 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from selling_accounts import Accounts
+from data_paths import database,check_default
 
-from core import connect, parse_file, preview, commit_file, report, products, save_product, save_recovery, save_manual_return, save_payment_review, save_status_correction, order_detail, today, rupees
+from core import connect, parse_file, preview, commit_file, report, products, save_product, save_products, save_recovery, save_manual_return, save_payment_review, save_status_correction, order_detail, today, rupees
 
 ROOT=Path(__file__).resolve().parent
-DB_PATH=ROOT/'data'/'flipkart.sqlite3'
+DB_PATH=database('flipkart')
 PORT=8770
 MAX_UPLOAD=25*1024*1024
 
@@ -25,6 +29,7 @@ MAX_UPLOAD=25*1024*1024
 def make_server(db_path=DB_PATH,port=PORT):
     with closing(connect(db_path)):
         pass
+    accounts=Accounts(db_path,'flipkart')
     pending={}
     lock=threading.Lock()
 
@@ -64,18 +69,25 @@ def make_server(db_path=DB_PATH,port=PORT):
                 parsed=urlparse(self.path)
                 query={k:v[0] for k,v in parse_qs(parsed.query).items()}
                 path=parsed.path
-                if path in ('/','/app.js','/style.css'):
+                if path=='/api/accounts':
+                    self.send(accounts.list());return
+                if path=='/api/accounts/backup':
+                    self.send(accounts.archive(),kind='application/zip',filename='flipkart-all-accounts.zip');return
+                account,account_db=accounts.request(self.headers,query)
+                if path in ('/','/app.js','/style.css','/account-panel.js','/account-panel.css'):
                     name='index.html' if path=='/' else path[1:]
-                    mime={'index.html':'text/html; charset=utf-8','app.js':'text/javascript; charset=utf-8','style.css':'text/css; charset=utf-8'}[name]
-                    self.send((ROOT/'static'/name).read_bytes(),kind=mime)
+                    mime={'index.html':'text/html; charset=utf-8','app.js':'text/javascript; charset=utf-8','style.css':'text/css; charset=utf-8','account-panel.js':'text/javascript; charset=utf-8','account-panel.css':'text/css; charset=utf-8'}[name]
+                    target=ROOT.parent/name if name.startswith('account-panel.') else ROOT/'static'/name
+                    self.send(target.read_bytes(),kind=mime)
                     return
                 if path=='/api/meta':
                     self.send(dict(app='flipkart-ledger',today=today(),scale=1_000_000))
                     return
                 if path=='/api/input':
-                    self.send([dict(name=p.name,size=p.stat().st_size) for p in sorted((ROOT/'input').iterdir()) if p.is_file() and p.suffix.lower() in ('.csv','.xlsx')])
+                    folder=ROOT/'input' if account==accounts.main else ROOT/'input'/'accounts'/account
+                    self.send([dict(name=p.name,size=p.stat().st_size) for p in sorted(folder.iterdir()) if p.is_file() and p.suffix.lower() in ('.csv','.xlsx')] if folder.exists() else [])
                     return
-                with closing(connect(db_path)) as db:
+                with closing(connect(account_db)) as db:
                     if path=='/api/report':
                         self.send(report(db,**{k:v for k,v in query.items() if k in ('start','end','as_of','sku')}))
                     elif path=='/api/products':
@@ -92,7 +104,7 @@ def make_server(db_path=DB_PATH,port=PORT):
                             dest=Path(folder)/'backup.sqlite3'
                             with closing(sqlite3.connect(dest)) as backup:
                                 db.backup(backup)
-                            self.send(dest.read_bytes(),kind='application/octet-stream',filename='flipkart-backup.sqlite3')
+                            self.send(dest.read_bytes(),kind='application/octet-stream',filename=f'{account}-backup.sqlite3')
                     elif path=='/api/export':
                         result=report(db,**{k:v for k,v in query.items() if k in ('start','end','as_of','sku')})
                         out=io.StringIO(newline='')
@@ -107,7 +119,7 @@ def make_server(db_path=DB_PATH,port=PORT):
                             # Neutralize spreadsheet formula injection in imported text.
                             values={k:("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@')) and k not in ('net','profit','provisional','purchase_total','packaging') else v) for k,v in values.items()}
                             writer.writerow(values)
-                        self.send(out.getvalue().encode('utf-8-sig'),kind='text/csv; charset=utf-8',filename='flipkart-orders.csv')
+                        self.send(out.getvalue().encode('utf-8-sig'),kind='text/csv; charset=utf-8',filename=f'{account}-orders.csv')
                     else:
                         self.send({'error':'Not found'},404)
             except (ValueError,KeyError,OSError) as exc:
@@ -122,11 +134,20 @@ def make_server(db_path=DB_PATH,port=PORT):
                     raise ValueError('Request is empty or exceeds 25 MB file limit')
                 value=json.loads(self.rfile.read(size))
                 path=urlparse(self.path).path
+                account,account_db=accounts.request(self.headers,{k:v[0] for k,v in parse_qs(urlparse(self.path).query).items()})
+                if path in ('/api/accounts/create','/api/accounts/rename'):
+                    if path.endswith('/create'):
+                        def initialize(path):
+                            with closing(connect(path)):pass
+                        self.send(accounts.create(value.get('name'),initialize))
+                    else:self.send(accounts.rename(value.get('id'),value.get('name')))
+                    return
                 if path=='/api/import/preview':
                     if 'input_name' in value:
                         name=value['input_name']
-                        target=(ROOT/'input'/name).resolve()
-                        if target.parent!=(ROOT/'input').resolve() or not target.is_file():
+                        folder=ROOT/'input' if account==accounts.main else ROOT/'input'/'accounts'/account
+                        target=(folder/name).resolve()
+                        if target.parent!=folder.resolve() or not target.is_file():
                             raise ValueError('Input file must be inside the Flipkart input folder')
                         if target.stat().st_size>MAX_UPLOAD:
                             raise ValueError('File exceeds 25 MB')
@@ -144,18 +165,23 @@ def make_server(db_path=DB_PATH,port=PORT):
                             pending.pop(k)
                         if len(pending)>=20:
                             pending.pop(next(iter(pending)))
-                        pending[token]=(result,payload,time.monotonic())
-                    self.send(preview(result)|dict(token=token))
+                        pending[token]=(result,payload,time.monotonic(),account)
+                    with closing(connect(account_db)) as db:
+                        self.send(preview(result,db)|dict(token=token))
                     return
-                with closing(connect(db_path)) as db:
+                with closing(connect(account_db)) as db:
                     if path=='/api/import/commit':
                         with lock:
                             data=pending.get(value['token'])
                             if not data or time.monotonic()-data[2]>1800:
                                 raise ValueError('Preview expired. Preview the file again.')
+                            if data[3]!=account:raise ValueError('Preview belongs to another selling account; select its account or preview again')
                             result=commit_file(db,data[0],data[1])
                             pending.pop(value['token'],None)
                         self.send(result)
+                    elif path=='/api/products/update':
+                        updated=save_products(db,value.get('products'))
+                        self.send(dict(saved=True,updated=updated))
                     elif path=='/api/product':
                         save_product(db,value)
                         self.send(dict(saved=True))
@@ -188,6 +214,7 @@ if __name__=='__main__':
     parser.add_argument('--port',type=int,default=PORT)
     parser.add_argument('--db',type=Path,default=DB_PATH)
     args=parser.parse_args()
+    check_default(args.db,'flipkart')
     server=make_server(args.db,args.port)
     print(f'Flipkart Ledger: http://127.0.0.1:{server.server_port}',flush=True)
     try:
