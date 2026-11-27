@@ -29,7 +29,7 @@ function productOptions(selected){return '<option value="">Choose master product
 function productEditor(p={}){
  openEditor(p.id?'Edit product':'Add master product',`<div class="fields"><label>Master SKU<input name="sku" value="${esc(p.sku)}" ${p.id?'readonly':''} required></label><label>Product name<input name="name" value="${esc(p.name)}" required></label><label>Stock unit<input name="unit" value="${esc(p.unit||'piece')}" required placeholder="piece, set, bottle, pair"></label><label>Reorder level<input type="number" name="reorder_level" min="0" step="1" value="${p.reorder_level||0}" required></label></div><label>Notes<textarea name="notes">${esc(p.notes)}</textarea></label><p class="small-note">Use the unit you physically count. A set of 20 brushes can be one “set”; a two-set listing consumes 2 sets.</p>`,async form=>{await save('/api/product',{...Object.fromEntries(new FormData(form)),...(p.id?{id:p.id}:{})});});
 }
-function componentRow(c={}){return `<div class="component-row"><label>Master product<select class="component-product" required>${productOptions(c.product_id)}</select></label><label>Units per listing<input class="component-units" type="number" min="1" step="1" value="${c.units||1}" required></label><button type="button" data-remove-row>Remove</button></div>`;}
+function componentRow(c={}){return `<div class="component-row">${masterProductPicker(c.product_id,'Master product')}<label>Units per listing<input class="component-units" type="number" min="1" step="1" value="${c.units||1}" required></label><button type="button" data-remove-row>Remove</button></div>`;}
 function wireRemove(){document.querySelectorAll('[data-remove-row]').forEach(b=>b.onclick=()=>b.parentElement.remove());}
 function skuSuggestions(account,query){
  const mapped=new Set(data.listings.map(l=>l.account_id+'\n'+l.seller_sku)),seen=new Set(),needle=query.trim().toLowerCase();
@@ -56,11 +56,17 @@ function listingEditor(l={}){
  openEditor('Map marketplace listing',`<div class="fields"><label>Selling account<select name="account_id" required ${l.id?'disabled':''}>${data.accounts.map(a=>`<option value="${a.id}" ${a.id===(l.account_id||'flipkart-main')?'selected':''}>${esc(a.name)}</option>`).join('')}</select></label><div id="sku-picker" class="sku-picker"><label>Marketplace SKU<input name="seller_sku" value="${esc(l.seller_sku)}" ${l.id?'readonly':''} required autocomplete="off" placeholder="Type SKU or product name" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="sku-results"></label><div id="sku-results" class="sku-results" role="listbox" aria-label="Matching marketplace SKUs" hidden></div></div></div><label>Listing description<input name="title" value="${esc(l.title)}"></label><h3>Stock consumed by ONE listing unit</h3><div id="components">${(l.components||[{}]).map(componentRow).join('')}</div><button id="add-component" type="button">+ Add component</button><p class="small-note">Search matches unmapped SKUs for the selected account, showing up to 20 results. Use 2 units for a two-pack, or add different products for a mixed bundle. Mapping edits affect future dispatches only.</p>`,async form=>{
   const account=l.id?l.account_id:form.elements.account_id.value;
   if(!l.id&&data.listings.some(v=>v.account_id===account&&v.seller_sku===form.elements.seller_sku.value.trim()))throw Error('This SKU is already mapped. Use Edit mapping to change its components.');
-  const components=[...form.querySelectorAll('.component-row')].map(row=>({product_id:row.querySelector('.component-product').value,units:row.querySelector('.component-units').value}));
+  const components=[...form.querySelectorAll('.component-row')].map(row=>({product_id:row.querySelector('.master-product-id').value,units:row.querySelector('.component-units').value}));
   await save('/api/listing',{...Object.fromEntries(new FormData(form)),account_id:l.id?l.account_id:form.elements.account_id.value,components});
  });
  if(!l.id)wireSkuSearch();
- $('#add-component').onclick=()=>{$('#components').insertAdjacentHTML('beforeend',componentRow());wireRemove();};wireRemove();
+ const components=$('#components');
+ components.querySelectorAll('.component-row').forEach(wireMasterProduct);
+ $('#add-component').onclick=()=>{
+  components.insertAdjacentHTML('beforeend',componentRow());
+  const row=components.lastElementChild;
+  wireMasterProduct(row);wireRemove();row.querySelector('.master-product-search').focus();
+ };wireRemove();
 }
 function mappingsPage(){
  const rows=data.listings.filter(l=>matches(l.seller_sku,l.title,l.account_name));
@@ -70,13 +76,77 @@ function mappingsPage(){
  $('#new-listing').onclick=()=>listingEditor();document.querySelectorAll('[data-edit-listing]').forEach(b=>b.onclick=()=>listingEditor(data.listings.find(l=>l.id===Number(b.dataset.editListing))));document.querySelectorAll('[data-candidate]').forEach(b=>b.onclick=()=>listingEditor(candidates.rows[Number(b.dataset.candidate)]));
 }
 const kinds={opening:'Opening stock',receipt:'Stock receipt',dispatch:'Dispatch listing',return:'Return received',damage:'Move sellable to damaged',writeoff:'Write off stock',adjustment:'Stock adjustment'};
-function stockLine(productId,chooseCondition=false){return `<div class="stock-line"><label>Product<select class="stock-product" required>${productOptions(productId)}</select></label><label>Units<input class="stock-quantity" type="number" step="1" min="1" value="1" required></label><label>Condition<select class="stock-bucket" required><option value="" disabled ${chooseCondition?'selected':''}>Choose stock condition</option><option value="sellable" ${chooseCondition?'':'selected'}>Sellable</option><option value="damaged">Damaged</option></select></label><label>Cost per stock unit (₹)<input class="stock-cost" type="number" min="0" step="0.01" placeholder="Unknown"></label><button type="button" data-remove-row>Remove</button></div>`;}
+let masterPickerId=0;
+const masterProductLabel=p=>`${p.sku} · ${p.name}`;
+function masterProductMatches(query){
+ const term=query.trim().toLowerCase();
+ return data.products.filter(p=>masterProductLabel(p).toLowerCase().includes(term));
+}
+function masterProductPicker(productId,label='Product'){
+ const product=data.products.find(p=>p.id===Number(productId));
+ const listId='master-products-'+ ++masterPickerId;
+ return `<div class="master-product-picker"><label>${esc(label)}<input class="master-product-search" role="combobox" aria-autocomplete="list" aria-controls="${listId}" aria-expanded="false" autocomplete="off" required placeholder="Choose or search product" value="${esc(product?masterProductLabel(product):'')}"></label><input type="hidden" class="master-product-id" value="${product?.id??''}"><div id="${listId}" class="master-product-list" role="listbox" aria-label="Master products" hidden></div></div>`;
+}
+function stockLine(productId,chooseCondition=false){
+ return `<div class="stock-line">${masterProductPicker(productId)}<label>Units<input class="stock-quantity" type="number" step="1" min="1" value="1" required></label><label>Condition<select class="stock-bucket" required><option value="" disabled ${chooseCondition?'selected':''}>Choose stock condition</option><option value="sellable" ${chooseCondition?'':'selected'}>Sellable</option><option value="damaged">Damaged</option></select></label><label>Cost per stock unit (₹)<input class="stock-cost" type="number" min="0" step="0.01" placeholder="Unknown"></label><button type="button" data-remove-row>Remove</button></div>`;
+}
+function wireMasterProduct(row){
+ const input=row.querySelector('.master-product-search'),selected=row.querySelector('.master-product-id'),list=row.querySelector('.master-product-list');
+ let options=[],active=-1;
+ const close=()=>{
+  list.hidden=true;
+  input.setAttribute('aria-expanded','false');
+  input.removeAttribute('aria-activedescendant');
+ };
+ const show=query=>{
+  options=masterProductMatches(query);active=-1;
+  list.innerHTML=options.map((p,i)=>`<div id="${list.id}-${i}" role="option" aria-selected="false" data-index="${i}">${esc(masterProductLabel(p))}</div>`).join('')||'<div class="small-note">No matching products</div>';
+  list.hidden=false;
+  input.setAttribute('aria-expanded','true');
+  input.removeAttribute('aria-activedescendant');
+ };
+ const choose=product=>{
+  selected.value=product.id;
+  input.value=masterProductLabel(product);
+  input.setCustomValidity('');
+  close();
+ };
+ input.onfocus=()=>{input.select();show(selected.value?'':input.value);};
+ input.onclick=()=>{if(list.hidden){input.select();show(selected.value?'':input.value);}};
+ input.oninput=()=>{
+  selected.value='';
+  input.setCustomValidity('Choose a product from the list.');
+  show(input.value);
+ };
+ input.onblur=close;
+ list.onmousedown=e=>e.preventDefault();
+ list.onclick=e=>{const option=e.target.closest('[data-index]');if(option)choose(options[Number(option.dataset.index)]);};
+ input.onkeydown=e=>{
+  if(e.key==='Escape'&&!list.hidden){e.preventDefault();e.stopPropagation();close();return;}
+  if(e.key==='Enter'&&!list.hidden){
+   e.preventDefault();
+   const product=options[active]||(options.length===1?options[0]:null);
+   if(product)choose(product);
+   return;
+  }
+  if(!['ArrowDown','ArrowUp'].includes(e.key))return;
+  e.preventDefault();
+  if(list.hidden)show(selected.value?'':input.value);
+  if(!options.length)return;
+  list.children[active]?.setAttribute('aria-selected','false');
+  active=active<0?(e.key==='ArrowDown'?0:options.length-1):(active+(e.key==='ArrowDown'?1:-1)+options.length)%options.length;
+  const option=list.children[active];
+  option.setAttribute('aria-selected','true');
+  input.setAttribute('aria-activedescendant',option.id);
+  option.scrollIntoView({block:'nearest'});
+ };
+}
 function movementEditor(productId=null){
  if(!data.products.length){notice('Add master products before recording stock.',true);page='products';render();return;}
  const request=crypto.randomUUID();
  openEditor('Record stock movement',`<div class="fields"><label>Movement<select name="kind">${Object.entries(kinds).map(([v,label])=>`<option value="${v}">${label}</option>`).join('')}</select></label><label>Effective date<input name="occurred_on" type="date" max="${meta.today}" value="${meta.today}" required></label><label><span id="movement-reference-label">Reference (optional)</span><input name="reference" placeholder="Leave blank to generate a reference"></label><label>Notes / reason<input name="notes" placeholder="Required for damage, write-off or adjustment"></label></div><div id="manual-stock"><div id="stock-lines">${stockLine(productId)}</div><button id="add-stock-line" type="button">+ Add product</button></div><div id="dispatch-stock" hidden><div class="fields"><label>Mapped listing<select name="listing_id"><option value="">Choose listing</option>${data.listings.map(l=>`<option value="${l.id}">${esc(l.account_name)} · ${esc(l.seller_sku)} (${l.can_fulfil} on hand)</option>`).join('')}</select></label><label>Listing quantity<input name="quantity" type="number" step="1" min="1" value="1"></label></div><p class="small-note">All bundle components are deducted together. If any product is short, nothing is saved.</p></div><p id="movement-help" class="small-note"></p>`,async form=>{
   const value={...Object.fromEntries(new FormData(form)),request_id:request};
-  if(value.kind!=='dispatch'){delete value.listing_id;delete value.quantity;value.items=[...form.querySelectorAll('.stock-line')].map(row=>({product_id:row.querySelector('.stock-product').value,quantity:row.querySelector('.stock-quantity').value,bucket:row.querySelector('.stock-bucket').value,unit_cost:row.querySelector('.stock-cost').disabled?'':row.querySelector('.stock-cost').value}));}
+  if(value.kind!=='dispatch'){delete value.listing_id;delete value.quantity;value.items=[...form.querySelectorAll('.stock-line')].map(row=>({product_id:row.querySelector('.master-product-id').value,quantity:row.querySelector('.stock-quantity').value,bucket:row.querySelector('.stock-bucket').value,unit_cost:row.querySelector('.stock-cost').disabled?'':row.querySelector('.stock-cost').value}));}
   await save('/api/movement',value);
  });
  const toggle=(kindChanged=false)=>{const kind=$('#editor').elements.kind.value,dispatch=kind==='dispatch';$('#manual-stock').hidden=dispatch;$('#dispatch-stock').hidden=!dispatch;$('#editor').querySelectorAll('#manual-stock input,#manual-stock select').forEach(e=>e.disabled=dispatch);$('#editor').elements.listing_id.disabled=!dispatch;$('#editor').elements.listing_id.required=dispatch;$('#editor').elements.quantity.disabled=!dispatch;
@@ -98,7 +168,13 @@ function movementEditor(productId=null){
  if(productId)$('#editor').elements.kind.value='receipt';
  const movementKind=$('#editor').elements.kind;
  movementKind.onchange=()=>toggle(true);
- $('#add-stock-line').onclick=()=>{$('#stock-lines').insertAdjacentHTML('beforeend',stockLine(null,movementKind.value==='adjustment'));wireRemove();toggle();};wireRemove();toggle();
+ $('#add-stock-line').onclick=()=>{
+  const lines=$('#stock-lines');
+  lines.insertAdjacentHTML('beforeend',stockLine(null,movementKind.value==='adjustment'));
+  wireRemove();toggle();
+  wireMasterProduct(lines.lastElementChild);
+  lines.lastElementChild.querySelector('.master-product-search').focus();
+ };wireMasterProduct($('#stock-lines').firstElementChild);wireRemove();toggle();
 }
 function ledgerPage(){
  const rows=data.documents.filter(d=>matches(d.reference,d.notes,d.kind,...d.lines.map(l=>l.sku)));

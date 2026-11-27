@@ -23,6 +23,17 @@ class BusinessTests(unittest.TestCase):
         if confirm:self.post('confirm',bill_id=bid)
         return bid
     def receive(self,bid,qty,**kw):return self.post('receive',bill_id=bid,items=[dict(product_id=self.pid,quantity=qty)],**kw)
+    def test_packaging_purchases_are_separate_and_payment_reduces_cash(self):
+        self.post('opening_cash',account_id=self.aid,amount='6000')
+        packaging=self.post('expense',category='Packaging supplies',payee='Box supplier',amount='5000')['id']
+        self.post('expense',category='Rent',payee='Landlord',amount='100')
+        before=report(self.db)['totals']
+        self.assertEqual((before['cash'],before['expense_due'],before['expenses'],before['packaging_purchases']),
+                         (600000,510000,10000,500000))
+        self.post('expense_payment',account_id=self.aid,expense_id=packaging,amount='5000')
+        after=report(self.db)['totals']
+        self.assertEqual((after['cash'],after['cash_out'],after['expense_due'],after['expenses'],after['packaging_purchases']),
+                         (100000,500000,10000,10000,500000))
     def test_bill_freight_allocates_exact_paise_and_flows_to_stock_cost(self):
         other=save_product(self.db,dict(sku='B',name='B',unit='piece'))
         items=[dict(product_id=self.pid,quantity=1,rate='120',discount='20',tax='18',freight='5'),

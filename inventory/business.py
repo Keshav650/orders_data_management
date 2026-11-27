@@ -135,7 +135,10 @@ def report(db,on=None):
             balances[p['account_id']]['balance']-=amount;balances[p['to_account_id']]['balance']+=amount
         if kind=='settlement':fees+=p['fees']
         if kind=='income':income+=amount
-    for x in expenses:x['paid']=sum(e['payload']['amount'] for e in events if e['kind']=='expense_payment' and e['payload']['expense_id']==x['id']);x['outstanding']=x['amount']-x['paid']
+    for x in expenses:
+        x['paid']=sum(e['payload']['amount'] for e in events if e['kind']=='expense_payment' and e['payload']['expense_id']==x['id'])
+        x['outstanding']=x['amount']-x['paid']
+        x['packaging_supplies']=x['category'].strip().casefold()=='packaging supplies'
     suppliers=[]
     for s in db.execute('SELECT * FROM suppliers ORDER BY name'):
         s=dict(s);sid=s['id'];s['billed']=sum(b['total']-b['credit'] for b in bills if b['confirmed'] and b['supplier_id']==sid)
@@ -154,7 +157,7 @@ def report(db,on=None):
     cash_in=sum(e['payload']['amount'] for e in events if e['kind'] in ('owner_in','income','settlement','supplier_refund'))
     cash_out=sum(e['payload']['amount'] for e in events if e['kind'] in ('supplier_payment','expense_payment','owner_out'))
     return dict(as_of=on,bills=bills,suppliers=suppliers,cash_accounts=accounts,expenses=expenses,events=history[::-1],reservations=reservations,returns=returns,
-                totals=dict(cash=sum(a['balance'] for a in accounts),cash_in=cash_in,cash_out=cash_out,supplier_due=sum(max(0,s['balance']) for s in suppliers),supplier_advance=sum(max(0,-s['balance']) for s in suppliers),expense_due=sum(x['outstanding'] for x in expenses),expenses=sum(x['amount'] for x in expenses),settlement_fees=fees,other_income=income))
+                totals=dict(cash=sum(a['balance'] for a in accounts),cash_in=cash_in,cash_out=cash_out,supplier_due=sum(max(0,s['balance']) for s in suppliers),supplier_advance=sum(max(0,-s['balance']) for s in suppliers),expense_due=sum(x['outstanding'] for x in expenses),expenses=sum(x['amount'] for x in expenses if not x['packaging_supplies']),packaging_purchases=sum(x['amount'] for x in expenses if x['packaging_supplies']),settlement_fees=fees,other_income=income))
 
 
 def purchase_lines(db,items,bill_freight=0):
