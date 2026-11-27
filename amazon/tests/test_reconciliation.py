@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -26,6 +27,20 @@ class AmazonReconciliationTests(unittest.TestCase):
         self.db.close()
         self.temp_dir.cleanup()
 
+    def test_inventory_cutover_uses_dispatch_total_and_marketplace_packaging(self):
+        self.db.execute("""INSERT INTO orders(order_item_id,amazon_order_id,purchase_date,order_status,sku,quantity,item_price,raw)
+                        VALUES ('item_1','order_1','2026-09-15','Shipped','BS-TEST',2,40000,'{}')""")
+        save_products(self.db,[{'sku':'BS-TEST','cost':'150','packaging':'5'}],'0001-01-01')
+        with patch('recon.engine.inventory_costs',return_value=lambda *a,**k:dict(source='inventory',total=12345)):
+            row=report(self.db,mode='all')['orders'][0]
+        self.assertEqual(row['product_cost'],12345)
+        self.assertEqual(row['packaging'],500)
+        self.assertEqual(row['cost_sources'],['inventory'])
+        with patch('recon.engine.inventory_costs',return_value=lambda *a,**k:dict(
+                source='inventory',total=12345,retained_total=6500,component_inspected=True)):
+            row=report(self.db,mode='all')['orders'][0]
+        self.assertEqual(row['product_cost'],6500)
+
     def test_idempotent_order_upsert(self):
         order_file = SAMPLE_DIR / '156206206633020751.txt'
         if not order_file.exists():
@@ -40,6 +55,9 @@ class AmazonReconciliationTests(unittest.TestCase):
         res1 = commit_file(self.db, parsed1)
         self.db.commit()
         self.assertEqual(res1['added_records'], p1['new_records'])
+        from stock_events import pending_jobs
+        self.assertEqual(len(pending_jobs(self.db)),1)
+        self.assertEqual(len(json.loads(pending_jobs(self.db)[0][1])),p1['new_records'])
 
         # Re-importing same file must NOT duplicate
         parsed2 = parse_file(order_file.name, payload, kind='orders')

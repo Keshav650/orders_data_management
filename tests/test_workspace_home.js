@@ -6,4 +6,7 @@ vm.runInContext('cards(state)',ctx);const html=elements.get('#apps').innerHTML;
 assert(html.includes('Open Amazon'));assert(html.includes('http://127.0.0.1:8775'));assert(html.includes('2 selling accounts'));
 assert(html.includes('data-start="flipkart"'));assert(html.includes('aria-disabled="true"'));assert(html.includes('&lt;script&gt;'));assert(!html.includes('<script>'));
 assert.equal(elements.get('#summary').textContent,'1 of 2 apps running');assert.equal(elements.get('#data-path').textContent,'Local data');
+vm.runInContext("backupView({latest:null,stock:{ok:false,error:'None yet'}})",ctx);assert.equal(elements.get('#download-backup').hidden,true);
+vm.runInContext("backupView({latest:{saved_at:'2026-11-23',databases:8},stock:{ok:true,file:'stock.sqlite3',saved_at:'2026-11-23'}})",ctx);assert.equal(elements.get('#download-backup').hidden,false);assert(elements.get('#backup-status').textContent.includes('8 databases'));
+const inventoryHtml=fs.readFileSync(path.join(__dirname,'../inventory/static/index.html'),'utf8');assert(inventoryHtml.includes('Stock &amp; Accounts'));assert(!inventoryHtml.includes('data-page="backups"'));assert(!inventoryHtml.includes('/api/backup/download'));
 console.log('Workspace home checks passed: app links, live status, account count, stopped-state controls and escaping.');

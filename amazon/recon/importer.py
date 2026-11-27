@@ -1,3 +1,7 @@
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from stock_events import queue_orders
 """Strict source readers and idempotent upsert engine for Amazon files."""
 import csv
 import hashlib
@@ -623,6 +627,7 @@ def commit_file(db, parsed):
 
     p_info.update(added_records=added, updated_records=updated)
     db.execute('INSERT INTO import_runs(import_id, summary) VALUES (?,?)', (import_id, json.dumps(p_info)))
+    queue_orders(db,[record['order_item_id'] for table,fp,record,raw in parsed['records'] if table=='orders'])
     return p_info
 
 

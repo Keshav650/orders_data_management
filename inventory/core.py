@@ -28,12 +28,46 @@ CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY,request_id TEXT NOT NUL
  kind TEXT NOT NULL,scope TEXT NOT NULL,reference TEXT NOT NULL,occurred_on TEXT NOT NULL,notes TEXT NOT NULL,
  payload TEXT NOT NULL,reversal_of TEXT UNIQUE REFERENCES documents(id),created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
  UNIQUE(kind,scope,reference));
+CREATE INDEX IF NOT EXISTS stock_document_reference ON documents(reference);
 CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,document_id TEXT NOT NULL REFERENCES documents(id),
  product_id INTEGER NOT NULL REFERENCES products(id),bucket TEXT NOT NULL CHECK(bucket IN ('sellable','damaged')),
  quantity INTEGER NOT NULL CHECK(quantity!=0));
 CREATE INDEX IF NOT EXISTS stock_product ON movements(product_id,bucket);
 CREATE TABLE IF NOT EXISTS openings(product_id INTEGER PRIMARY KEY REFERENCES products(id),document_id TEXT REFERENCES documents(id));
+CREATE TABLE IF NOT EXISTS reservations(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),reference TEXT NOT NULL,
+ listing_id INTEGER NOT NULL REFERENCES listings(id),quantity INTEGER NOT NULL,occurred_on TEXT NOT NULL,
+ closed_on TEXT,document_id TEXT REFERENCES documents(id),components TEXT NOT NULL,UNIQUE(account_id,reference));
+CREATE TABLE IF NOT EXISTS stock_sync_settings(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,start_on TEXT NOT NULL);
+INSERT OR IGNORE INTO stock_sync_settings VALUES(1,0,'');
+CREATE TABLE IF NOT EXISTS stock_sync_listings(listing_id INTEGER PRIMARY KEY REFERENCES listings(id),start_on TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS stock_sync_state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS stock_event_migrations(name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS reference_sequences(stem TEXT PRIMARY KEY,number INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS marketplace_cutover(id INTEGER PRIMARY KEY CHECK(id=1),cutover_on TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS marketplace_cutover_reviews(
+ account_id TEXT NOT NULL,item_id TEXT NOT NULL,cutover_on TEXT NOT NULL,
+ decision TEXT NOT NULL CHECK(decision IN ('opening','dispatch')),dispatch_on TEXT,
+ reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(account_id,item_id,cutover_on));
+CREATE TABLE IF NOT EXISTS marketplace_cutover_pending(
+ account_id TEXT NOT NULL,item_id TEXT NOT NULL,cutover_on TEXT NOT NULL,
+ observed_on TEXT NOT NULL,PRIMARY KEY(account_id,item_id,cutover_on));
 '''
+
+STOCK_REFERENCE_PREFIXES={'opening':'STK','receipt':'RCV','dispatch':'DSP','return':'RET',
+                          'damage':'DMG','writeoff':'WOF','adjustment':'ADJ','reversal':'REV'}
+
+def next_reference(db,prefix,when):
+    """Allocate a readable reference inside the caller's write transaction."""
+    stem=prefix+'-'+when.replace('-','')
+    while True:
+        number=db.execute('''INSERT INTO reference_sequences(stem,number) VALUES (?,1)
+            ON CONFLICT(stem) DO UPDATE SET number=number+1 RETURNING number''',(stem,)).fetchone()[0]
+        reference=f'{stem}-{number:03d}'
+        taken=db.execute('''SELECT 1 FROM documents WHERE reference=?
+            UNION ALL SELECT 1 FROM business_events WHERE reference=?
+            UNION ALL SELECT 1 FROM bills WHERE invoice=? LIMIT 1''',(reference,reference,reference)).fetchone()
+        if not taken:return reference
 
 def today():return datetime.now(timezone(timedelta(hours=5,minutes=30))).date().isoformat()
 def text(value):return str(value or '').strip()
@@ -51,6 +85,8 @@ def connect(path):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     db=sqlite3.connect(path,timeout=30);db.row_factory=sqlite3.Row
     db.executescript(SCHEMA)
+    from business import SCHEMA as BUSINESS_SCHEMA
+    db.executescript(BUSINESS_SCHEMA)
     return db
 def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 
@@ -91,28 +127,32 @@ def save_listing(db,value):
         for pid,units in checked.items():db.execute('INSERT INTO components VALUES (?,?,?)',(lid,pid,units))
     return lid
 
-def post_stock(db,value):
+def post_stock(db,value,managed=False):
     """One append-only document; serialize writers and reject historical negatives."""
     request=text(value.get('request_id'))
     if not request or len(request)>100:raise ValueError('A request ID is required')
     fingerprint=hashlib.sha256(canonical(value).encode()).hexdigest()
-    db.execute('BEGIN IMMEDIATE')
+    if not managed:db.execute('BEGIN IMMEDIATE')
     try:
-        old=db.execute('SELECT id,fingerprint FROM documents WHERE request_id=?',(request,)).fetchone()
+        old=db.execute('SELECT id,fingerprint,reference FROM documents WHERE request_id=?',(request,)).fetchone()
         if old:
             if old['fingerprint']!=fingerprint:raise ValueError('This request ID was already used for different data')
-            db.rollback();return dict(id=old['id'],duplicate=True)
+            if not managed:db.rollback()
+            return dict(id=old['id'],duplicate=True,reference=old['reference'])
         kind=text(value.get('kind'));when=day(value.get('occurred_on'))
         if when>today():raise ValueError('Future stock movements are not allowed')
         reference=text(value.get('reference'));notes=text(value.get('notes'))
-        if not reference:raise ValueError('A unique delivery, order or adjustment reference is required')
         if kind not in ('opening','receipt','dispatch','return','damage','writeoff','adjustment','reversal'):
             raise ValueError('Unknown stock movement')
+        if kind=='dispatch' and not reference:raise ValueError('Order reference is required for a dispatch')
+        if not reference:reference=next_reference(db,STOCK_REFERENCE_PREFIXES[kind],when)
         if kind in ('damage','writeoff','adjustment','reversal') and not notes:raise ValueError('Give a reason for this stock change')
         scope='warehouse';lines=[];reversal=None;frozen=dict(value)
         if kind=='reversal':
             reversal=text(value.get('reversal_of'));original=db.execute('SELECT * FROM documents WHERE id=?',(reversal,)).fetchone()
             if not original or original['kind']=='reversal':raise ValueError('Choose an original stock document')
+            if not managed and db.execute('SELECT 1 FROM business_stock WHERE document_id=?',(reversal,)).fetchone():raise ValueError('Correct this linked document from Purchases or Orders so its related records stay consistent')
+            if db.execute('SELECT 1 FROM reservations WHERE document_id=?',(reversal,)).fetchone():raise ValueError('An allocated dispatch cannot be reversed independently of its order')
             if when<original['occurred_on']:raise ValueError('Reversal cannot precede the original document')
             if db.execute('SELECT 1 FROM documents WHERE reversal_of=?',(reversal,)).fetchone():raise ValueError('This document was already reversed')
             scope=original['scope']
@@ -136,7 +176,7 @@ def post_stock(db,value):
                 if qty==0:raise ValueError('Quantity must not be zero')
                 bucket=text(item.get('bucket') or 'sellable')
                 if bucket not in ('sellable','damaged'):raise ValueError('Choose sellable or damaged stock')
-                key=(pid,bucket) if kind=='opening' else pid
+                key=(pid,bucket) if kind=='opening' or managed and kind=='adjustment' else pid
                 if key in seen:raise ValueError('Each product/condition must appear once in an opening count; other movements allow one line per product')
                 seen.add(key)
                 if kind=='opening' and db.execute('SELECT 1 FROM movements WHERE product_id=?',(pid,)).fetchone():raise ValueError('Opening stock must be the first movement for this product; use an adjustment to correct it')
@@ -154,6 +194,13 @@ def post_stock(db,value):
             for r in db.execute('SELECT d.occurred_on,SUM(m.quantity) AS n FROM movements m JOIN documents d ON d.id=m.document_id WHERE m.product_id=? AND m.bucket=? GROUP BY d.occurred_on',(pid,bucket)):
                 history[r['occurred_on']]+=r['n']
             history[when]+=delta;balance=0
+            # Reservations protect sellable units at every affected date.
+            if bucket=='sellable':
+                for r in db.execute('SELECT * FROM reservations'):
+                    units=sum(c['units'] for c in json.loads(r['components']) if c['product_id']==pid)*r['quantity']
+                    if units:
+                        history[r['occurred_on']]-=units
+                        if r['closed_on']:history[r['closed_on']]+=units
             for dated,n in sorted(history.items()):
                 balance+=n
                 if balance<0:
@@ -162,26 +209,48 @@ def post_stock(db,value):
         did=str(uuid.uuid4())
         db.execute('INSERT INTO documents(id,request_id,fingerprint,kind,scope,reference,occurred_on,notes,payload,reversal_of) VALUES (?,?,?,?,?,?,?,?,?,?)',(did,request,fingerprint,kind,scope,reference,when,notes,canonical(frozen),reversal))
         for pid,bucket,qty in lines:db.execute('INSERT INTO movements(document_id,product_id,bucket,quantity) VALUES (?,?,?,?)',(did,pid,bucket,qty))
+        if kind in ('opening','receipt','return','adjustment'):
+            from business import money
+            additions=[item for item in value.get('items',[]) if int(item['quantity'])>0]
+            costs={}
+            for item in additions:
+                if str(item.get('unit_cost','')).strip():
+                    pid=int(item['product_id']);costs[pid]=costs.get(pid,0)+money(item['unit_cost'],'Unit cost')*int(item['quantity'])
+            for pid,cost in costs.items():
+                if all(str(i.get('unit_cost','')).strip() for i in additions if int(i['product_id'])==pid):db.execute('INSERT INTO stock_costs VALUES (?,?,?)',(did,pid,cost))
         if kind=='opening':
             for pid in {p for p,b,n in lines}:db.execute('INSERT INTO openings VALUES (?,?)',(pid,did))
-        db.commit();return dict(id=did,duplicate=False)
+        if not managed:db.commit()
+        return dict(id=did,duplicate=False,reference=reference)
     except Exception:
-        db.rollback();raise
+        if not managed:db.rollback()
+        raise
 
 def snapshot(db,on=None):
     on=day(on or today());products=[dict(r) for r in db.execute('SELECT * FROM products ORDER BY sku')]
     counts=defaultdict(lambda:dict(sellable=0,damaged=0))
     for r in db.execute('SELECT m.product_id,m.bucket,SUM(m.quantity) n FROM movements m JOIN documents d ON d.id=m.document_id WHERE d.occurred_on<=? GROUP BY m.product_id,m.bucket',(on,)):
         counts[r['product_id']][r['bucket']]=r['n']
-    for p in products:p.update(counts[p['id']]);p['low_stock']=p['sellable']<=p['reorder_level']
+    reserved=defaultdict(int)
+    for r in db.execute('SELECT * FROM reservations WHERE occurred_on<=? AND (closed_on IS NULL OR closed_on>?)',(on,on)):
+        for c in json.loads(r['components']):reserved[c['product_id']]+=c['units']*r['quantity']
+    for p in products:
+        p.update(counts[p['id']]);p['reserved']=reserved[p['id']];p['available']=p['sellable']-p['reserved'];p['low_stock']=p['available']<=p['reorder_level']
+        p['awaiting_inspection']=0
+    pending=defaultdict(int)
+    for r in db.execute('SELECT w.received,r.components FROM warehouse_returns w JOIN reservations r ON r.id=w.reservation_id WHERE w.occurred_on<=? AND (w.inspected_on IS NULL OR w.inspected_on>?)',(on,on)):
+        for c in json.loads(r['components']):pending[c['product_id']]+=c['units']*r['received']
+    for p in products:p['awaiting_inspection']=pending[p['id']]
     listings=[]
     for row in db.execute('SELECT l.*,a.name account_name,a.marketplace FROM listings l JOIN accounts a ON a.id=l.account_id ORDER BY a.marketplace,l.seller_sku'):
         r=dict(row);r['components']=[dict(c) for c in db.execute('SELECT c.*,p.sku,p.name,p.unit FROM components c JOIN products p ON p.id=c.product_id WHERE listing_id=? ORDER BY p.sku',(r['id'],))]
-        r['can_fulfil']=min((counts[c['product_id']]['sellable']//c['units'] for c in r['components']),default=0)
+        r['can_fulfil']=min(((counts[c['product_id']]['sellable']-reserved[c['product_id']])//c['units'] for c in r['components']),default=0)
         listings.append(r)
     documents=[]
     for row in db.execute('SELECT d.*,(SELECT id FROM documents r WHERE r.reversal_of=d.id) reversed_by FROM documents d WHERE occurred_on<=? ORDER BY occurred_on DESC,created_at DESC,id DESC LIMIT 300',(on,)):
-        r=dict(row);r.pop('fingerprint');r['payload']=json.loads(r['payload']);r['lines']=[dict(l) for l in db.execute('SELECT m.*,p.sku,p.unit FROM movements m JOIN products p ON p.id=m.product_id WHERE document_id=?',(r['id'],))];documents.append(r)
+        r=dict(row);r.pop('fingerprint');r['payload']=json.loads(r['payload']);r['lines']=[dict(l) for l in db.execute('SELECT m.*,p.sku,p.unit FROM movements m JOIN products p ON p.id=m.product_id WHERE document_id=?',(r['id'],))]
+        linked=db.execute('SELECT e.kind FROM business_stock s JOIN business_events e ON e.id=s.event_id WHERE s.document_id=?',(r['id'],)).fetchone()
+        r['business_kind']=linked['kind'] if linked else None;documents.append(r)
     return dict(as_of=on,products=products,listings=listings,accounts=[dict(r) for r in db.execute('SELECT * FROM accounts ORDER BY marketplace,name')],documents=documents,
         totals=dict(products=len(products),sellable=sum(p['sellable'] for p in products),damaged=sum(p['damaged'] for p in products),low_stock=sum(p['low_stock'] for p in products)))
 
@@ -209,9 +278,9 @@ def marketplace_candidates(root):
     return dict(rows=rows,errors=errors)
 
 def export_stock(db,on=None):
-    out=io.StringIO(newline='');writer=csv.writer(out);writer.writerow(['master_sku','name','stock_unit','sellable','damaged','reorder_level','as_of'])
+    out=io.StringIO(newline='');writer=csv.writer(out);writer.writerow(['master_sku','name','stock_unit','sellable','reserved','available','awaiting_inspection','damaged','reorder_level','as_of'])
     snap=snapshot(db,on)
     for p in snap['products']:
-        values=[p['sku'],p['name'],p['unit'],p['sellable'],p['damaged'],p['reorder_level'],snap['as_of']]
+        values=[p['sku'],p['name'],p['unit'],p['sellable'],p['reserved'],p['available'],p['awaiting_inspection'],p['damaged'],p['reorder_level'],snap['as_of']]
         writer.writerow(["'"+v if isinstance(v,str) and v.startswith(('=','+','-','@','\t','\r')) else v for v in values])
     return out.getvalue().encode('utf-8-sig')

@@ -25,7 +25,7 @@ def main():
                 time.sleep(.2)
                 if not running():break
             else:raise RuntimeError('Server has not stopped yet')
-        print('Inventory stopped. Saved data is preserved.');return
+        print('Stock & Accounts stopped. Saved data is preserved.');return
     if not active:
         (ROOT/'data').mkdir(exist_ok=True)
         kwargs=dict(cwd=ROOT,stdin=subprocess.DEVNULL)
@@ -37,6 +37,6 @@ def main():
             if child.poll() is not None:raise RuntimeError('Startup failed. See inventory/data/server.log')
             time.sleep(.2)
         else:raise RuntimeError('Startup timed out. See inventory/data/server.log')
-    print('Inventory workspace: '+URL)
+    print('Stock & Accounts: '+URL)
     if not args.no_browser:webbrowser.open(URL)
 if __name__=='__main__':main()

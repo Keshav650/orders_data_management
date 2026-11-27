@@ -308,7 +308,7 @@ function renderOrderTable() {
       `<td>${badge(o.status)}</td>` +
       `<td>${badge(o.payment_state)}<div class="details">${o.is_deferred ? '<span style="color:#b45309">Pending delivery release</span>' : (o.latest_trans_date ? fmtDate(o.latest_trans_date) : 'No settlement yet')}</div></td>` +
       `<td class="num">${inr(o.settlement)}</td>` +
-      `<td class="num">${o.product_cost === null ? '<strong class="missing-cost">Missing cost</strong>' : inr(o.product_cost)}</td>` +
+      `<td class="num">${o.product_cost === null ? '<strong class="missing-cost">Missing cost</strong>' : inr(o.product_cost)}${o.cost_sources?.includes('inventory')?'<div class="details">Inventory dispatch cost</div>':''}</td>` +
       `<td class="num">${o.packaging === null ? '<strong class="missing-cost">Missing cost</strong>' : inr(o.packaging)}</td>` +
       `<td class="num ${o.contribution < 0 ? 'negative' : 'positive'}">${inr(o.contribution)}${o.costs_missing ? '<div class="missing-cost">Provisional</div>' : ''}</td>` +
       `</tr>`).join('') || '<tr><td colspan="10" class="empty">No matching orders found.</td></tr>'}` +
@@ -664,11 +664,12 @@ async function openOrder(id) {
       `<label class="form-label">Note<input id="recovery-note" value="${escapeHTML(row.recovery_note)}" placeholder="Tracking or condition note"></label>` +
       `<button class="primary" data-save-recovery="${escapeHTML(id)}">Save disposition</button>` +
       `</div>` : '') +
-    `<h3>Raw source audit rows</h3>` +
+    `<div id="amazon-component-inspection"></div><h3>Raw source audit rows</h3>` +
     [...detail.orders, ...detail.transactions, ...detail.returns].map(r =>
       `<details class="details"><summary>${escapeHTML(r.type || r.order_status || 'Record')} (${fmtDate(r.purchase_date || r.post_date || r.return_date)})</summary><pre>${escapeHTML(JSON.stringify(JSON.parse(r.raw), null, 2))}</pre></details>`
     ).join('');
 
+  if(row&&['RTO','RETURN','EXCHANGE','LOST'].includes(row.status)&&typeof mountComponentInspection==='function')mountComponentInspection($('#amazon-component-inspection'),api,id);
   $('#detail-dialog').showModal();
 }
 
@@ -735,10 +736,10 @@ document.addEventListener('click', e => run(async () => {
       const res = await api('/api/import/commit', { tokens: previews.map(p => p.token) });
       const added = res.imported.reduce((n, r) => n + (r.added_records || 0), 0);
       const updated = res.imported.reduce((n, r) => n + (r.updated_records || 0), 0);
-      lastImportSummary = `<div class="notice info">Import complete: ${number(added)} records added, ${number(updated)} existing records refreshed. <button class="secondary-btn" data-nav="dashboard">Open Overview</button></div>`;
+      lastImportSummary = `<div class="notice info">Import complete: ${number(added)} records added, ${number(updated)} existing records refreshed. ${escapeHTML(stockImportMessage(res.stock))} <button class="secondary-btn" data-nav="dashboard">Open Overview</button></div>`;
       previews = [];
       await refresh();
-      toast('Imports successfully saved to database.');
+      toast('Import saved. '+stockImportMessage(res.stock));
     } finally {
       b.disabled = false;
     }
@@ -747,7 +748,8 @@ document.addEventListener('click', e => run(async () => {
     const scans = await api('/api/scan-downloads');
     let count = 0;
     for (const f of scans) {
-      await api('/api/import/scan-load', { path: f.path });
+      const loaded=await api('/api/import/scan-load', { path: f.path });
+      if(loaded.stock?.state!=='updated')toast(stockImportMessage(loaded.stock));
       count++;
     }
     toast(`Imported ${count} file(s) from input/ folder!`);
@@ -892,3 +894,11 @@ $('#as-of').value = localToday();
 $('#mode').value = 'mature';
 if (pageNames[location.hash.slice(1)]) currentPage = location.hash.slice(1);
 run(refresh);
+
+function stockImportMessage(stock){
+ if(!stock)return '';
+ if(stock.state==='updated')return stock.changed?'Stock updated: '+stock.changed+' movement(s).':'Stock is up to date.';
+ if(stock.state==='partial')return 'Stock updates applied; some orders await SKU mapping or exception review.';
+ if(stock.state==='paused')return 'Stock tracking is paused; updates are queued.';
+ return stock.message||'Stock update queued for retry.';
+}

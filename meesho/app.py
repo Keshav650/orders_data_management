@@ -19,6 +19,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from selling_accounts import Accounts
 from data_paths import database,check_default
+from stock_events import after_import
 
 from recon.database import connect
 from recon.engine import report, products, save_products, save_settings, save_recovery, order_detail, create_product, set_product_disabled
@@ -36,6 +37,7 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
     with connect(db_path) as db:
         pass
     accounts=Accounts(db_path,'meesho')
+    if Path(db_path).resolve()==database('meesho').resolve():threading.Thread(target=lambda:after_import('meesho',db_path),daemon=True).start()
     pending, pending_lock = {}, threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -207,7 +209,7 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                             db.commit()
                             for token in body['tokens']:
                                 del pending[token]
-                        self.send({'imported': results})
+                        self.send({'imported': results,'stock':after_import('meesho',db_path)})
                     elif path == '/api/products/create':
                         create_product(db, body)
                         db.commit()

@@ -1,0 +1,26 @@
+const fs=require('fs'),path=require('path'),vm=require('vm'),assert=require('assert');
+const elements=new Map();let selected=[],requests=[];
+const document={querySelector(s){if(!elements.has(s))elements.set(s,{value:'',hidden:false,disabled:false,textContent:'',innerHTML:'',querySelectorAll(){return selected;},addEventListener(){}});return elements.get(s);},querySelectorAll(){return [];}};
+const ctx=vm.createContext({document,console});
+vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8').replace(/initialize\(\);\s*$/,''),ctx);
+vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/business.js'),'utf8'),ctx);
+ctx.requests=requests;
+vm.runInContext(`meta={today:'2026-11-23'};stockSync={enabled:true,start_on:'2026-11-23'};
+openEditor=(title,fields,action)=>{saveAction=action;$('#sync-since').value='2026-11-23';};
+api=async path=>{requests.push(path);return {since:path.split('=')[1],errors:[],rows:[{key:'ORDER',item:'ORDER',platform:'meesho',account_name:'Main',sku:'SC-6',quantity:1,status:'SHIPPED',stock_state:'dispatched',stock_date:'2026-11-23',action:'done',effective_on:'',issues:[]}]};};`,ctx);
+(async()=>{
+ await vm.runInContext('marketplaceEditor()',ctx);
+ assert.equal(requests[0],'/api/marketplace/preview?since=2026-11-23');
+ assert.equal(elements.get('#save').disabled,true,'Posting must be disabled with no selection');
+ assert(elements.get('#sync-results').innerHTML.includes('Already handled'));
+ assert(elements.get('#sync-results').innerHTML.includes('dispatched'));
+ await vm.runInContext('saveAction(document.querySelector("#editor"))',ctx);
+ assert.equal(requests.length,1,'Empty submission must not post or throw the old load/review error');
+ elements.get('#sync-since').value='2026-11-22';
+ await elements.get('#sync-since').onchange();
+ assert.equal(requests.at(-1),'/api/marketplace/preview?since=2026-11-22');
+ const checkbox={checked:true},date={value:''};selected=[{dataset:{syncRow:'ORDER'},querySelector(s){return s.includes('checkbox')?checkbox:date;}}];
+ elements.get('#sync-results').onchange();assert.equal(elements.get('#save').disabled,true,'Missing manual date blocks posting');
+ date.value='2026-11-23';elements.get('#sync-results').onchange();assert.equal(elements.get('#save').disabled,false);
+ console.log('Sync review checks passed: automatic loading, handled order state, date changes and guarded submission.');
+})().catch(error=>{console.error(error);process.exitCode=1;});

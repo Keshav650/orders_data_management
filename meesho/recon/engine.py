@@ -7,6 +7,7 @@ import json
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from marketplace_costs import inventory_costs
 
 from .importer import day, sku_key, money, counted_payments
 from .costing import purchase_cost, packaging_cost
@@ -99,6 +100,7 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
     selected_skus = set(sku_key(s) for s in (skus or ([sku] if sku else [])) if s)
     sku = bool(selected_skus)
     as_of = day(as_of or date.today().isoformat())
+    dispatch_cost = inventory_costs(db, 'meesho', as_of)
     cutoff = (date.fromisoformat(as_of) - timedelta(days=21)).isoformat()
     earliest, latest = db.execute('SELECT MIN(order_date),MAX(order_date) FROM order_events').fetchone()
     # Limit the default spend period to actual imported order coverage. This
@@ -176,6 +178,11 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
         if current_status == 'EXCHANGE':
             row_issues.append('Exchange: one product cost counted; additional replacement costs need review')
         unit_cost, cost_source_sku, initial_cost_applied = purchase_cost(versions, sku_key(base['sku']), base['order_date'])
+        shared = dispatch_cost(sid,base['order_date'],current_status,quantity=base['quantity'])
+        if shared is not None:
+            unit_cost = rounded(Decimal(shared['total'])/base['quantity']) if shared['total'] is not None else None
+            cost_source_sku = None
+            initial_cost_applied = False
         packaging = packaging_cost(versions[sku_key(base['sku'])])
         recovery = recoveries.get(sid, {})
         # RTO stock is reusable by default; explicit dated outcomes override it.
@@ -183,8 +190,13 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
         recovery_state = recovery.get('state', default_recovery) if current_status in ('RETURN', 'RTO', 'LOST', 'EXCHANGE') else None
         if cancelled:
             product_cost, packaging = 0, 0
+        elif shared is not None and 'retained_total' in shared:
+            product_cost = shared['retained_total']
         elif recovery_state == 'sellable' and current_status in ('RETURN', 'RTO'):
             product_cost = 0
+        elif shared is not None:
+            product_cost = shared['total']
+            if shared.get('issue'):row_issues.append(shared['issue'])
         elif unit_cost is None:
             product_cost = None
             row_issues.append('Missing product cost for order date')
@@ -205,6 +217,7 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
                      product_cost=product_cost, packaging=packaging, contribution=contribution,
                      costs_missing=product_cost is None or packaging is None,
                      cost_source_sku=cost_source_sku, initial_cost_applied=initial_cost_applied,
+                     cost_source=shared['source'] if shared is not None else 'marketplace',
                      recovery=recovery_state, recovery_note=recovery.get('note', ''), issues=row_issues, **financial)
         result.append(order)
         for issue in row_issues:

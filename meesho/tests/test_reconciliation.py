@@ -5,6 +5,8 @@ import json
 import tempfile
 import threading
 import unittest
+import sqlite3
+from unittest.mock import patch
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -57,6 +59,12 @@ class ReconciliationTests(unittest.TestCase):
     def test_quantity_and_packaging_once(self):
         self.order(qty=3); self.cost(); self.payment(amount='400')
         self.assertEqual(self.result()['summary']['net_profit'], 4100)
+
+    def test_inventory_cutover_uses_dispatch_total_without_second_tax_extraction(self):
+        self.order(qty=2);self.cost();self.payment()
+        with patch('recon.engine.inventory_costs',return_value=lambda *a,**k:dict(source='inventory',total=12345)):
+            row=self.result()['orders'][0]
+        self.assertEqual((row['product_cost'],row['packaging'],row['cost_source']),(12345,500,'inventory'))
 
     def test_packaging_snapshot_cannot_override_backdated_price(self):
         self.order(when='2026-09-17'); self.cost(cost='100')
@@ -372,7 +380,16 @@ class HTTPTests(unittest.TestCase):
                 upload={'name':'test.csv','kind':'orders','payload':base64.b64encode(csv_bytes).decode(),'effective_date':'0001-01-01'}
                 preview=post('/api/import/preview',upload)
                 self.assertEqual(preview['counts']['order_events'],1)
-                post('/api/import/commit',{'tokens':[preview['token']]})
+                def after_saved(platform,default_db):
+                    check=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)
+                    try:
+                        self.assertEqual(check.execute('SELECT COUNT(*) FROM order_events').fetchone()[0],1)
+                        self.assertEqual(check.execute('SELECT COUNT(*) FROM stock_update_outbox').fetchone()[0],1)
+                    finally:check.close()
+                    return dict(state='updated',changed=1)
+                with patch('app.after_import',side_effect=after_saved) as stock:
+                    saved=post('/api/import/commit',{'tokens':[preview['token']]})
+                    self.assertEqual(saved['stock']['state'],'updated');stock.assert_called_once_with('meesho',path)
                 again=post('/api/import/preview',upload)
                 self.assertTrue(again['already_imported'])
                 post('/api/products',{'effective_date':'0001-01-01','updates':[{'sku':'Test SKU','cost':'100','packaging':'5'}]})

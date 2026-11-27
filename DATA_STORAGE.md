@@ -47,13 +47,13 @@ The common backup destination is:
 
 `C:\Users\kesha\OneDrive\Documents\ChatGPT\order_data_recon\data\backups`
 
-- **Inventory → Backups & recovery → Back up all apps** creates a verified copy
+- **Business Workspace → Backups → Back up all apps** creates a verified copy
   of all working app/account databases, including account registries.
 - Alternatively, double-click **backup_all_data.bat** or run
   `python manage_data.py backup` from this project.
 - Full backups go in `all-databases/<timestamp>/`, with a manifest, table counts,
   content fingerprints and file checksums. Archives are not repeatedly backed up.
-- Inventory still creates its own snapshot after each saved change, at startup
+- Stock & Accounts still creates its own snapshot after each saved change, at startup
   and hourly while running, now under `data/backups/inventory/`.
 - The initial migration's recovery snapshots are under `migration/<timestamp>/`.
 

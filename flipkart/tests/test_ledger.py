@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request,build_opener,ProxyHandler
+from unittest.mock import patch
 
 from core import connect,parse_file,commit_file,report,save_product,save_recovery,save_manual_return,money,rupees
 from app import make_server
@@ -37,6 +38,13 @@ class LedgerTests(unittest.TestCase):
         payload=csv_file(ORDER_HEADERS,[[f'OI:{iid}',f'OD{iid}',ordered,status,'"""SKU:A"""','Title',quantity,'2026-07-05',return_on]])
         return commit_file(self.db,parse_file('order.csv',payload),payload)
 
+    def test_order_import_persists_a_stock_task_and_duplicate_remains_retryable(self):
+        from stock_events import pending_jobs
+        self.order(status='SHIPPED')
+        self.assertEqual(json.loads(pending_jobs(self.db)[0][1]),['100'])
+        self.order(status='SHIPPED')
+        self.assertEqual(len(pending_jobs(self.db)),2)
+
     def payment(self,net='120.123',paid='2026-07-10',sale='150',refund='0',rt='',neft='N1',iid='100',copies=1,received=True):
         row=[neft,paid,net,iid,'A','2026-07-01',sale,refund,'0',rt,'Product Delivered' if rt and received else 'NA']
         payload=csv_file(PAY_HEADERS,[row]*copies)
@@ -47,6 +55,20 @@ class LedgerTests(unittest.TestCase):
 
     def result(self,on='2026-08-01'):
         return report(self.db,as_of=on)['orders'][0]
+
+    def test_inventory_cutover_converts_paise_and_keeps_marketplace_packaging(self):
+        self.order(quantity=2);self.payment();self.cost()
+        with patch('core.inventory_costs',return_value=lambda *a,**k:dict(
+                source='inventory',total=12345,quantity=2,effective_on='2026-07-02')):
+            row=self.result()
+        self.assertEqual((row['purchase_total'],row['purchase_unit'],row['packaging']),
+                         (money('123.45'),money('61.725'),money('5')))
+        self.assertEqual((row['cost_source'],row['cost_effective_on']),('inventory','2026-07-02'))
+        with patch('core.inventory_costs',return_value=lambda *a,**k:dict(
+                source='inventory',total=12345,quantity=2,effective_on='2026-07-02',
+                retained_total=6500,component_inspected=True)):
+            row=self.result()
+        self.assertEqual(row['purchase_total'],money('65'))
 
     def test_sku_totals_count_units_once_and_keep_unresolved_profit_separate(self):
         self.order(iid='100',quantity=2);self.payment(iid='100');self.cost()
@@ -404,6 +426,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM file_imports').fetchone()[0],before)
 
     def test_all_units_inspected_but_half_refunded_remains_provisional(self):
+        from core import save_partial_refund_review
         self.order(quantity=2,status='RETURN_REQUESTED');self.cost(cost='250',packaging='10')
         self.payment(net='783.994',sale='788')
         self.payment(net='-632.717',sale='0',refund='-394',rt='Customer Return',paid='2026-07-11',neft='N2')
@@ -412,6 +435,14 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(r['provisional'],money('-108.723'))
         self.assertIn('Return refund appears incomplete',r['issues'])
         self.assertIsNone(r['profit'])
+        save_partial_refund_review(self.db,dict(item_id='100',as_of='2026-07-16',
+                                   fingerprint=r['payment_fingerprint'],confirmed=True))
+        confirmed=self.result()
+        self.assertTrue(confirmed['partial_refund_confirmed'])
+        self.assertEqual(confirmed['profit'],money('-108.723'))
+        self.assertEqual(confirmed['net'],r['net'])
+        self.payment(net='0',sale='0',rt='Customer Return',paid='2026-07-18',neft='N4')
+        self.assertIn('Return refund appears incomplete',self.result()['issues'])
         self.payment(net='-394',sale='0',refund='-394',rt='Customer Return',paid='2026-07-20',neft='N3')
         r=self.result()
         self.assertEqual(r['profit'],money('-502.723'))

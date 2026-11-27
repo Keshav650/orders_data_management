@@ -6,6 +6,7 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +15,10 @@ from core import connect,snapshot,save_product,save_listing,post_stock,marketpla
 from backups import Backups
 from data_paths import database,backup_root,check_default,data_root
 from manage_data import full_backup
+from stock_events import dispatch as dispatch_stock_events
+import business
+import marketplace_stock
+import return_tracking
 
 ROOT=Path(__file__).resolve().parent
 DB=database('inventory')
@@ -24,6 +29,9 @@ PORT=8780
 def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
     with closing(connect(db_path)):pass
     backups=Backups(db_path,backup_dir);stop=threading.Event();token=secrets.token_urlsafe(32)
+    def run_automatic(bootstrap=False):
+        if Path(db_path).resolve()!=DB.resolve():return dict(state='not_configured',changed=0)
+        return dispatch_stock_events(bootstrap=bootstrap)
     class Handler(BaseHTTPRequestHandler):
         def setup(self):super().setup();self.connection.settimeout(30)
         def send(self,value,status=200,kind='application/json; charset=utf-8',filename=None):
@@ -47,8 +55,8 @@ def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
             if not self.allowed():return
             try:
                 parsed=urlparse(self.path);path=parsed.path;q={k:v[0] for k,v in parse_qs(parsed.query).items()}
-                if path in ('/','/app.js','/style.css'):
-                    name='index.html' if path=='/' else path[1:];mime={'index.html':'text/html','app.js':'text/javascript','style.css':'text/css'}[name]
+                if path in ('/','/app.js','/business.js','/style.css'):
+                    name='index.html' if path=='/' else path[1:];mime={'index.html':'text/html','app.js':'text/javascript','business.js':'text/javascript','style.css':'text/css'}[name]
                     self.send((ROOT/'static'/name).read_bytes(),kind=mime+'; charset=utf-8');return
                 if path=='/api/meta':self.send(dict(app='inventory-workspace',today=today(),token=token,db_path=str(db_path),data_root=str(data_root()),backup_root=str(backup_root())));return
                 if path=='/api/backup/status':self.send(backups.status());return
@@ -57,6 +65,16 @@ def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
                     if path=='/api/stock':
                         sync_accounts(db,ROOT.parent)
                         self.send(snapshot(db,q.get('as_of')))
+                    elif path=='/api/business':
+                        result=business.report(db,q.get('as_of'));result['valuation']=business.valuation(db,result['as_of']);result['marketplace_returns']=return_tracking.report(db,result['as_of']);self.send(result)
+                    elif path=='/api/marketplace/preview':self.send(marketplace_stock.preview(db,ROOT.parent,q.get('since')))
+                    elif path=='/api/stock-sync':self.send(marketplace_stock.automation_status(db))
+                    elif path=='/api/stock-sync/cutover':self.send(marketplace_stock.cutover_queue(db,ROOT.parent))
+                    elif path=='/api/bill/attachment':
+                        row=db.execute('SELECT filename,attachment FROM bills WHERE id=?',(q.get('id'),)).fetchone()
+                        if not row or not row['attachment']:raise ValueError('Attachment not found')
+                        extension=row['filename'].rsplit('.',1)[-1].lower()
+                        self.send(row['attachment'],kind='application/octet-stream',filename='purchase-bill.'+extension)
                     elif path=='/api/export':self.send(export_stock(db,q.get('as_of')),kind='text/csv; charset=utf-8',filename='inventory-stock.csv')
                     elif path=='/api/backup/download':
                         result=backups.create()
@@ -68,7 +86,7 @@ def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
             if not self.allowed(True):return
             try:
                 size=int(self.headers.get('Content-Length','0'))
-                if size<=0 or size>1024*1024:raise ValueError('Request is empty or too large')
+                if size<=0 or size>8*1024*1024:raise ValueError('Request is empty or too large (maximum 8 MB)')
                 value=json.loads(self.rfile.read(size))
                 if not isinstance(value,dict):raise ValueError('Expected an object')
                 if self.path=='/api/stop':
@@ -79,16 +97,38 @@ def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
                     if self.path=='/api/product':result=dict(id=save_product(db,value))
                     elif self.path=='/api/listing':result=dict(id=save_listing(db,value))
                     elif self.path=='/api/movement':result=post_stock(db,value)
+                    elif self.path=='/api/business':result=business.write(db,value)
+                    elif self.path=='/api/bill/preview':self.send(business.import_csv(db,value));return
+                    elif self.path=='/api/marketplace/apply':result=marketplace_stock.apply(db,ROOT.parent,value)
+                    elif self.path=='/api/returns/meesho/import':result=return_tracking.import_meesho(db,value)
+                    elif self.path=='/api/returns/inspect':result=return_tracking.inspect(db,value)
+                    elif self.path=='/api/returns/opening':result=return_tracking.close_as_opening(db,value)
+                    elif self.path=='/api/returns/pre-cutover':result=return_tracking.record_pre_cutover(db,value)
+                    elif self.path=='/api/returns/sync':
+                        only=(value['account_id'],value['item_id']) if 'account_id' in value else None
+                        result=return_tracking.sync_inspections(db,ROOT.parent,only)
+                    elif self.path=='/api/stock-sync/cutover':result=marketplace_stock.configure_cutover(db,value)
+                    elif self.path=='/api/stock-sync/cutover/review':result=marketplace_stock.review_cutover(db,ROOT.parent,value)
+                    elif self.path=='/api/stock-sync/settings':
+                        result=marketplace_stock.configure_automation(db,value)
+                        if value['enabled']:threading.Thread(target=run_automatic,daemon=True).start()
                     else:self.send(dict(error='Not found'),404);return
+                if self.path in ('/api/listing','/api/movement') or self.path=='/api/business' and value.get('action')!='update_stock_cost':
+                    result['stock']=run_automatic()
+                if self.path in ('/api/stock-sync/cutover','/api/stock-sync/cutover/review'):
+                    result['stock']=run_automatic()
                 try:result['backup']=backups.create()
                 except (OSError,sqlite3.Error) as exc:result['backup']=dict(ok=False,error=str(exc))
-                self.send(dict(saved=True,**result))
+                self.send({'saved':True,**result})
             except (ValueError,OSError,sqlite3.Error,KeyError,TypeError) as exc:self.send(dict(error=str(exc)),400)
     server=ThreadingHTTPServer(('127.0.0.1',port),Handler);server.daemon_threads=True
     def background():
+        # Recover durable work once at startup. The hourly wake is for backup
+        # only; marketplace tracking has no recurring scan or refresh timer.
+        run_automatic(bootstrap=True)
         while not stop.is_set():
             try:backups.create()
-            except (OSError,sqlite3.Error):pass
+            except (OSError,sqlite3.Error,ValueError):pass
             if stop.wait(3600):break
     thread=threading.Thread(target=background,daemon=True);thread.start()
     server.backup_stop=stop

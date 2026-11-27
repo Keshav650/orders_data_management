@@ -17,6 +17,9 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from selling_accounts import Accounts
 from data_paths import database,check_default
+from stock_events import after_import
+from return_components import component_details, save_component_details
+from core import save_partial_refund_review
 
 from core import connect, parse_file, preview, commit_file, report, products, save_product, save_products, save_recovery, save_manual_return, save_payment_review, save_status_correction, order_detail, today, rupees
 
@@ -30,6 +33,7 @@ def make_server(db_path=DB_PATH,port=PORT):
     with closing(connect(db_path)):
         pass
     accounts=Accounts(db_path,'flipkart')
+    if Path(db_path).resolve()==database('flipkart').resolve():threading.Thread(target=lambda:after_import('flipkart',db_path),daemon=True).start()
     pending={}
     lock=threading.Lock()
 
@@ -74,6 +78,8 @@ def make_server(db_path=DB_PATH,port=PORT):
                 if path=='/api/accounts/backup':
                     self.send(accounts.archive(),kind='application/zip',filename='flipkart-all-accounts.zip');return
                 account,account_db=accounts.request(self.headers,query)
+                if path=='/return-components.js':
+                    self.send((ROOT.parent/'return-components.js').read_bytes(),kind='text/javascript; charset=utf-8');return
                 if path in ('/','/app.js','/style.css','/account-panel.js','/account-panel.css'):
                     name='index.html' if path=='/' else path[1:]
                     mime={'index.html':'text/html; charset=utf-8','app.js':'text/javascript; charset=utf-8','style.css':'text/css; charset=utf-8','account-panel.js':'text/javascript; charset=utf-8','account-panel.css':'text/css; charset=utf-8'}[name]
@@ -88,7 +94,9 @@ def make_server(db_path=DB_PATH,port=PORT):
                     self.send([dict(name=p.name,size=p.stat().st_size) for p in sorted(folder.iterdir()) if p.is_file() and p.suffix.lower() in ('.csv','.xlsx')] if folder.exists() else [])
                     return
                 with closing(connect(account_db)) as db:
-                    if path=='/api/report':
+                    if path=='/api/return-components':
+                        self.send(component_details(db,'flipkart',account,query.get('id','')))
+                    elif path=='/api/report':
                         self.send(report(db,**{k:v for k,v in query.items() if k in ('start','end','as_of','sku')}))
                     elif path=='/api/products':
                         self.send(products(db,query.get('date')))
@@ -178,7 +186,7 @@ def make_server(db_path=DB_PATH,port=PORT):
                             if data[3]!=account:raise ValueError('Preview belongs to another selling account; select its account or preview again')
                             result=commit_file(db,data[0],data[1])
                             pending.pop(value['token'],None)
-                        self.send(result)
+                        self.send(result|dict(stock=after_import('flipkart',db_path)))
                     elif path=='/api/products/update':
                         updated=save_products(db,value.get('products'))
                         self.send(dict(saved=True,updated=updated))
@@ -190,6 +198,12 @@ def make_server(db_path=DB_PATH,port=PORT):
                         self.send(dict(saved=True))
                     elif path=='/api/payment-review':
                         save_payment_review(db,value)
+                        self.send(dict(saved=True))
+                    elif path=='/api/partial-refund-review':
+                        save_partial_refund_review(db,value)
+                        self.send(dict(saved=True))
+                    elif path=='/api/return-components':
+                        save_component_details(db,'flipkart',account,value)
                         self.send(dict(saved=True))
                     elif path=='/api/recovery':
                         save_recovery(db,value)

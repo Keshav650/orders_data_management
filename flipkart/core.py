@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
+from marketplace_costs import inventory_costs
 
 SCALE = 1_000_000
 
@@ -111,6 +112,10 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS fk_return_inspections(item_id TEXT,effective_on TEXT,
       sellable INTEGER,damaged INTEGER,missing INTEGER,wrong INTEGER,notes TEXT,evidence TEXT,
       claim_reference TEXT,claim_status TEXT,PRIMARY KEY(item_id,effective_on));
+    CREATE TABLE IF NOT EXISTS fk_return_quantity_confirmations(item_id TEXT,effective_on TEXT,
+      return_id TEXT,reported_quantity INTEGER,PRIMARY KEY(item_id,effective_on));
+    CREATE TABLE IF NOT EXISTS fk_partial_refund_reviews(item_id TEXT,effective_on TEXT,
+      fingerprint TEXT,confirmed INTEGER NOT NULL,notes TEXT,PRIMARY KEY(item_id,effective_on));
     CREATE TABLE IF NOT EXISTS fk_manual_returns(item_id TEXT,effective_on TEXT,category TEXT,notes TEXT,
       PRIMARY KEY(item_id,effective_on));
     CREATE TABLE IF NOT EXISTS fk_customer_details(item_id TEXT PRIMARY KEY,details TEXT,import_id INTEGER REFERENCES file_imports(id));
@@ -342,9 +347,11 @@ def preview(result,db=None):
     return out
 
 def commit_file(db,result,payload):
+    from stock_events import queue_orders
     if result['errors']:
         raise ValueError('\n'.join(result['errors'][:20]))
     if db.execute('SELECT 1 FROM file_imports WHERE digest=?',(result['digest'],)).fetchone():
+        with db:queue_orders(db,[r['item_id'] for r in result['orders']])
         return dict(duplicate_file=True,added=0,updated=0,skipped=0)
     added=updated=skipped=0
     with db:
@@ -396,6 +403,7 @@ def commit_file(db,result,payload):
                 db.execute('INSERT OR IGNORE INTO fk_products(sku,title) VALUES (?,?)',(r['sku'],''))
         info=preview(result,db)|dict(added=added,updated=updated,skipped=skipped)
         db.execute('UPDATE file_imports SET summary=? WHERE id=?',(json.dumps(info),fid))
+        queue_orders(db,[r['item_id'] for r in result['orders']])
     return info
 
 def products(db,on=None):
@@ -470,8 +478,16 @@ def save_recovery(db,value):
         counts=[int(value.get(k,0) or 0) for k in ('sellable_units','damaged_units','missing_units','wrong_units')]
         if any(n<0 for n in counts) or sum(counts)>order['quantity']:
             raise ValueError('Inspected units must be non-negative and cannot exceed order quantity')
-        if not order_detail(db,iid,effective)['order']['returned']:
+        detail=order_detail(db,iid,effective)['order']
+        if not detail['returned']:
             raise ValueError('Inspection must be for a flagged return on or after its return date')
+        confirmation=None
+        if value.get('confirm_extra_received') in (True,'on'):
+            active=[r for r in detail['return_reports'] if r['phase']!='cancelled']
+            if (len(active)!=1 or not 0<active[0]['quantity']<sum(counts)-counts[2]
+                or sum(counts)!=order['quantity'] or effective<active[0]['approved_on']):
+                raise ValueError('Confirm only when the complete physical count exceeds the single active return report')
+            confirmation=active[0]
         claim=value.get('claim_status','Not filed')
         if claim not in ('Not filed','Pending','Approved','Rejected','Paid'):
             raise ValueError('Invalid claim status')
@@ -479,6 +495,10 @@ def save_recovery(db,value):
             db.execute('INSERT OR REPLACE INTO fk_recovery VALUES (?,?,?,?)',(iid,effective,'mixed',counts[0]))
             db.execute('INSERT OR REPLACE INTO fk_return_inspections VALUES (?,?,?,?,?,?,?,?,?,?)',
                 (iid,effective,*counts,text(value.get('notes')),text(value.get('evidence')),text(value.get('claim_reference')),claim))
+            db.execute('DELETE FROM fk_return_quantity_confirmations WHERE item_id=? AND effective_on=?',(iid,effective))
+            if confirmation:
+                db.execute('INSERT INTO fk_return_quantity_confirmations VALUES (?,?,?,?)',
+                           (iid,effective,confirmation['return_id'],confirmation['quantity']))
         return
     state=value['state']
     if state not in ('unconfirmed','sellable','damaged','lost'):
@@ -609,6 +629,21 @@ def save_payment_review(db,value):
         db.execute('INSERT OR REPLACE INTO fk_payment_review_history VALUES (?,?,?,?,?)',(iid,effective,fingerprint,status,text(value.get('notes'))))
 
 
+def save_partial_refund_review(db,value):
+    iid=item_id(value['item_id']);effective=day(value.get('as_of') or today())
+    confirmed=value.get('confirmed')
+    if not isinstance(confirmed,bool):raise ValueError('Choose whether to confirm the partial refund')
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        order=order_detail(db,iid,effective)['order']
+        fingerprint=order['payment_fingerprint']
+        if value.get('fingerprint')!=fingerprint:
+            raise ValueError('Payments changed. Reopen this order before reviewing.')
+        if not order['partial_refund_eligible']:raise ValueError('No partial refund to confirm')
+        db.execute('INSERT OR REPLACE INTO fk_partial_refund_reviews VALUES (?,?,?,?,?)',
+                   (iid,effective,fingerprint,int(confirmed),text(value.get('notes'))))
+
+
 def tracking_details(raw):
     fields={norm(k.split(': ',1)[-1]):text(v) for k,v in raw.items()}
     def value(*keys):
@@ -724,6 +759,7 @@ def return_reports(db,as_of):
 
 def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None):
     as_of=day(as_of or today())
+    dispatch_cost=inventory_costs(db,'flipkart',as_of)
     start=day(start) if start else '0001-01-01'
     end=day(end) if end else as_of
     if start>end:
@@ -739,7 +775,10 @@ def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None
     duplicate_counts=Counter(r['item_id'] for r in duplicate_tx if r['paid_on'] and r['paid_on']<=as_of)
     corrections={r['item_id']:dict(r) for r in db.execute('SELECT * FROM fk_status_corrections WHERE effective_on<=? ORDER BY effective_on',(as_of,))}
     reviews={r['item_id']:dict(r) for r in db.execute('SELECT * FROM fk_payment_review_history WHERE effective_on<=? ORDER BY effective_on',(as_of,))}
+    refund_reviews={r['item_id']:dict(r) for r in db.execute('SELECT * FROM fk_partial_refund_reviews WHERE effective_on<=? ORDER BY effective_on',(as_of,))}
     inspections={(r['item_id'],r['effective_on']):dict(r) for r in db.execute('SELECT * FROM fk_return_inspections WHERE effective_on<=?',(as_of,))}
+    quantity_confirmations={(r['item_id'],r['effective_on']):(r['return_id'],r['reported_quantity'])
+                            for r in db.execute('SELECT * FROM fk_return_quantity_confirmations WHERE effective_on<=?',(as_of,))}
     logistics=defaultdict(list)
     return_exceptions=[]
     order_identities={r['item_id']:dict(r) for r in db.execute('SELECT item_id,sku,quantity,ordered_on FROM fk_orders')}
@@ -751,8 +790,38 @@ def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None
             if r['quantity']!=order['quantity']:mismatch.append('Return report quantity differs from order')
             if r['approved_on']<order['ordered_on']:mismatch.append('Return report date precedes order')
         else:mismatch.append('Order report missing')
-        if mismatch:return_exceptions.append({k:r[k] for k in ('return_id','item_id','sku','quantity','phase','source')}|dict(issues=mismatch))
-        logistics[r['item_id']].append(r|dict(issues=mismatch))
+        logistics[r['item_id']].append(r|dict(issues=mismatch,reported_issues=list(mismatch),resolved_issues=[]))
+    # Resolve matching once, before status, receipt, review queues and totals use
+    # it. Keep the original checks alongside the effective checks for auditing.
+    matched_split_returns=set()
+    for iid,records in logistics.items():
+        active=[r for r in records if r['phase']!='cancelled']
+        order=order_identities.get(iid)
+        recovery_row=recoveries.get(iid,{})
+        inspection=inspections.get((iid,recovery_row.get('effective_on','')))
+        confirmation=quantity_confirmations.get((iid,recovery_row.get('effective_on','')))
+        split_matches=bool(order and inspection and len(active)>1
+            and sum(r['quantity'] for r in active)==order['quantity']
+            and len({r['tracking'] for r in active if r['tracking']})==len(active)
+            and all(r['phase']=='completed' and r['quantity']>0
+                    and r['completed_on'] and inspection['effective_on']>=r['completed_on']
+                    and r['issues']==['Return report quantity differs from order'] for r in active)
+            and sum(inspection[k] for k in ('sellable','damaged','wrong'))==order['quantity'])
+        if split_matches:matched_split_returns.add(iid)
+        for r in records:
+            confirmed=confirmation==(r['return_id'],r['quantity'])
+            r['quantity_confirmed']=confirmed
+            explained=bool(order and inspection and len(active)==1 and r in active and
+                inspection['effective_on']>=r['approved_on'] and
+                0<r['quantity']<order['quantity'] and
+                sum(inspection[k] for k in ('sellable','damaged','missing','wrong'))==order['quantity'] and
+                (inspection['sellable']<=r['quantity'] or confirmed))
+            if explained or split_matches and r in active:
+                issue='Return report quantity differs from order'
+                r['issues']=[v for v in r['issues'] if v!=issue]
+                r['resolved_issues']=[issue]
+            if r['issues']:
+                return_exceptions.append({k:r[k] for k in ('return_id','item_id','sku','quantity','phase','source','issues')})
     tx=[r for r in unique_tx if r['paid_on'] and r['paid_on']<=as_of]
     grouped=defaultdict(list)
     for r in tx:
@@ -790,7 +859,7 @@ def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None
         net=sum(r['net'] for r in p)
         status_return='RETURN' in o['status'] and (correction_applies or not o['return_on'] or o['return_on']<=as_of)
         ret=[r for r in p if r['return_type'] or r['refund']<0]
-        return_received=any(norm(r['return_status'])=='productdelivered' for r in ret) or bool(valid_returns) and len(valid_returns)==len(active_returns) and all(r['received'] for r in valid_returns)
+        return_received=o['item_id'] in matched_split_returns or any(norm(r['return_status'])=='productdelivered' for r in ret) or bool(valid_returns) and len(valid_returns)==len(active_returns) and all(r['received'] for r in valid_returns)
         manual=manual_returns.get(o['item_id'])
         if correction_applies and o['status']=='DELIVERED':manual=None
         returned=bool(ret) or status_return or bool(manual) or bool(active_returns)
@@ -819,11 +888,15 @@ def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None
         cancellation_refunded=bool(cancelled and not active_returns and not o['dispatched_on'] and credited_sale>0 and refunded_sale==credited_sale and net<=0)
         if cancellation_refunded:charged_units=0
         issues=[]
-        for r in return_records:
+        for r in active_returns:
             issues.extend(issue for issue in r['issues'] if issue not in issues)
-        if active_returns and correction_applies:
+        compatible_return_correction=bool(correction_applies and
+            (o['status']=='RETURN_REQUESTED' or o['status']=='RETURNED' and
+             (logistics_completed or inspection and awaiting==0 and
+              all(inspection['effective_on']>=r['approved_on'] for r in active_returns))))
+        if active_returns and correction_applies and not compatible_return_correction:
             issues.append('Order correction conflicts with active return report')
-        if len(active_returns)>1:
+        if len(active_returns)>1 and o['item_id'] not in matched_split_returns:
             issues.append('Multiple active Return IDs need review')
         # An undocumented outcome code alone is not evidence of another shipment
         # once an RTO is completed and received. Explicit replacements still block.
@@ -838,6 +911,11 @@ def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None
         if correction_applies and o['status']=='DELIVERED' and ret:
             issues.append('Delivered correction conflicts with return settlement')
         purchase=c['purchase'] if c else None
+        shared=dispatch_cost(o['item_id'],o['ordered_on'],reported_status,o['dispatched_on'],quantity=o['quantity'])
+        if shared is not None:
+            purchase=None if shared['total'] is None else int((Decimal(shared['total'])*(SCALE//100)/shared['quantity']).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
+            if shared.get('issue') and charged_units:issues.append(shared['issue'])
+        component_inspected=bool(shared and shared.get('component_inspected'))
         packaging=c['packaging'] if c else None
         if cancellation_refunded:purchase=0;packaging=0
         excluded=cancelled and not p and not active_returns
@@ -860,9 +938,9 @@ def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None
             if 'REPLACE' in o['status'] or 'EXCHANGE' in o['status']:
                 issues.append('Replacement costs need review')
             if returned:
-                if awaiting>assumed_sellable and not cancellation_refunded:
+                if awaiting>assumed_sellable and not cancellation_refunded and not component_inspected:
                     issues.append('Return inspection incomplete')
-                if o['status']=='RETURN_REQUESTED' and not return_received and not logistics_completed:
+                if o['status']=='RETURN_REQUESTED' and not return_received and not logistics_completed and not (inspection and awaiting==0 and all(inspection['effective_on']>=r['approved_on'] for r in active_returns)):
                     issues.append('Return still requested')
             else:
                 if policy['policy']=='unknown':
@@ -872,13 +950,19 @@ def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None
                         issues.append('Delivery date needed')
                     elif (date.fromisoformat(o['delivered_on'])+timedelta(days=policy['return_days'])).isoformat()>=as_of:
                         issues.append('Return window open')
-        if returned:
-            sale_total=credited_sale
-            refunded=-sum(r['refund'] for r in p)
-            if sale_total>0 and refunded<sale_total:
-                issues.append('Return refund appears incomplete')
+        refunded=-sum(r['refund'] for r in p)
+        partial_refund_eligible=returned and 0<refunded<credited_sale
+        refund_review=refund_reviews.get(o['item_id'])
+        partial_refund_confirmed=bool(partial_refund_eligible and refund_review and
+                                      refund_review['confirmed'] and refund_review['fingerprint']==fingerprint)
+        if returned and credited_sale>0 and refunded<credited_sale and not partial_refund_confirmed:
+            issues.append('Return refund appears incomplete')
         purchase_total=0 if charged_units==0 else None if purchase is None else purchase*charged_units
-        loss_evidenced=returned and any(inspected[k]>0 for k in ('damaged','missing','wrong'))
+        if charged_units and shared is not None and shared['total'] is not None:
+            purchase_total=int((Decimal(shared['total'])*(SCALE//100)*charged_units/shared['quantity']).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
+        if component_inspected and not cancellation_refunded:
+            purchase_total=shared['retained_total']*(SCALE//100)
+        loss_evidenced=returned and (any(inspected[k]>0 for k in ('damaged','missing','wrong')) or component_inspected and purchase_total>0)
         estimated=net-purchase_total-packaging if (p or loss_evidenced) and purchase_total is not None and packaging is not None and (not cancelled or cancellation_refunded) else None
         if review_applies and payment_review['status']=='confirmed':
             issues=[issue for issue in issues if issue!='Multiple rows in one payout need review' and not (issue=='Sale payment not evidenced' and sum(r['net'] for r in p)>0)]
@@ -899,7 +983,11 @@ def report(db,start='',end='',as_of=None,sku='',_item_id=None,_transactions=None
             purchase_total=purchase_total,packaging=packaging,policy=policy['policy'],returned=returned,
             return_type=return_kind,return_status=logistics_status or (last_return['return_status'] if last_return else ''),return_reports=[{k:v for k,v in r.items() if k!='raw'} for r in return_records],
             return_received=return_received,
-            return_category=category,purchase_unit=purchase,cost_effective_on=c['effective_on'] if c else '',
+            return_category=category,purchase_unit=purchase,cost_effective_on=shared.get('effective_on','') if shared is not None else c['effective_on'] if c else '',
+            cost_source=shared['source'] if shared is not None else 'marketplace',
+            component_inspected=component_inspected,
+            partial_refund_eligible=partial_refund_eligible,partial_refund_confirmed=partial_refund_confirmed,
+            refund_review=refund_review,refund_amount=refunded,credited_sale=credited_sale,
             cost_units_charged=charged_units,assumed_sellable_units=assumed_sellable,manual_return=manual,
             recovery=recovery,recovered_quantity=recovered_quantity,issues=issues,excluded=excluded,
             inspection=inspected,awaiting_inspection_units=awaiting if returned else 0,

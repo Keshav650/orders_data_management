@@ -62,12 +62,99 @@ class ReturnsTests(unittest.TestCase):
         self.assertEqual(self.result()['assumed_sellable_units'],0)
         self.assertIn('Return report quantity differs from order',self.result()['issues'])
 
+    def test_complete_short_return_inspection_resolves_quantity_and_returned_correction(self):
+        self.order(quantity=4);self.case.payment(net='0',sale='150',refund='-150',rt='Customer Return')
+        self.load(self.data())
+        source=self.db.execute('SELECT import_id FROM fk_orders').fetchone()[0]
+        save_status_correction(self.db,dict(item_id='100',status='RETURNED',effective_on='2026-07-22',notes='Received',source_import_id=source))
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-22',sellable_units=1,missing_units=3))
+        r=self.result()
+        self.assertNotIn('Return report quantity differs from order',r['issues'])
+        self.assertNotIn('Order correction conflicts with active return report',r['issues'])
+        self.assertEqual(r['purchase_total'],money('120'))
+        self.assertEqual(r['profit'],money('-125'))
+        self.assertEqual(report(self.db,as_of='2026-08-01')['return_report_exceptions'],[])
+        self.assertIn('Return report quantity differs from order',r['return_reports'][0]['reported_issues'])
+        self.assertNotEqual(r['return_status'],'Return data needs review')
+        self.assertIn('Return report quantity differs from order',self.result('2026-07-21')['issues'])
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-23',sellable_units=1,missing_units=2))
+        self.assertIn('Return report quantity differs from order',self.result()['issues'])
+
+    def test_confirming_extra_received_units_resolves_only_the_quantity_check(self):
+        self.order(quantity=2);self.case.payment(net='0',sale='150',refund='-150',rt='Customer Return')
+        self.load(self.data(status='completed',completed='2026-07-20',completion='Delivered'))
+        inspection=dict(item_id='100',effective_on='2026-07-22',sellable_units=2)
+        save_recovery(self.db,inspection)
+        self.assertIn('Return report quantity differs from order',self.result()['issues'])
+        save_recovery(self.db,inspection|dict(confirm_extra_received=True))
+        row=self.result()
+        self.assertNotIn('Return report quantity differs from order',row['issues'])
+        self.assertTrue(row['return_reports'][0]['quantity_confirmed'])
+        self.assertEqual(row['inspection']['sellable'],2)
+
+    def test_distinct_completed_returns_match_one_full_physical_inspection(self):
+        self.order(quantity=2)
+        first=self.data(rid='R1',status='completed',completed='2026-07-20')
+        second=self.data(rid='R2',status='completed',completed='2026-07-20')
+        second[11]='RTr:TRACK2'
+        self.load(first,second)
+        self.assertIn('Multiple active Return IDs need review',self.result()['issues'])
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-22',sellable_units=1,damaged_units=1))
+        row=self.result()
+        self.assertNotIn('Multiple active Return IDs need review',row['issues'])
+        self.assertNotIn('Return report quantity differs from order',row['issues'])
+        self.assertTrue(row['return_received'])
+
     def test_cancelled_request_does_not_hide_new_active_return(self):
         self.order()
         self.load(self.data(rid='OLD',status='cancelled',kind='customer_return',cancelled='2026-07-15'),self.data(rid='NEW',approved='2026-07-16',kind='customer_return'))
         self.assertTrue(self.result()['returned']);self.assertEqual(self.result()['return_category'],'RVP')
         self.assertFalse(self.result('2026-07-15')['returned'])
         self.assertTrue(self.result('2026-07-14')['returned'])
+
+    def test_short_returns_support_damaged_missing_and_wrong_goods(self):
+        self.order(quantity=4);self.case.payment(net='0',sale='150',refund='-150',rt='Customer Return')
+        self.load(self.data())
+        for counts in [dict(sellable_units=1,missing_units=3),dict(sellable_units=0,damaged_units=1,missing_units=3),dict(sellable_units=0,wrong_units=1,missing_units=3),dict(sellable_units=1,damaged_units=3)]:
+            with self.subTest(counts=counts):
+                save_recovery(self.db,dict(item_id='100',effective_on='2026-07-22',**counts))
+                r=self.result()
+                self.assertEqual(r['issues'],[])
+                self.assertIsNotNone(r['profit'])
+                self.assertEqual(r['assumed_sellable_units'],0)
+                self.assertEqual(r['cost_units_charged'],4-counts['sellable_units'])
+
+    def test_inspection_does_not_clear_other_matching_errors_or_oversized_returns(self):
+        self.order(quantity=4,status='RETURNED');self.case.payment(net='0',sale='150',refund='-150',rt='Customer Return')
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-22',sellable_units=1,missing_units=3))
+        for args,issue in [(dict(sku='WRONG'),'Return report SKU differs from order'),(dict(approved='2026-06-30'),'Return report date precedes order'),(dict(quantity=5),'Return report quantity differs from order'),(dict(approved='2026-07-23'),'Return report quantity differs from order')]:
+            with self.subTest(args=args):
+                self.load(self.data(**args))
+                self.assertIn(issue,self.result()['issues'])
+                self.assertIsNone(self.result()['profit'])
+
+    def test_cancelled_quantity_mismatch_does_not_block_valid_active_return(self):
+        self.order(quantity=4);self.case.payment(net='0',sale='150',refund='-150',rt='Customer Return')
+        self.load(self.data(rid='OLD',status='cancelled',cancelled='2026-07-15'),self.data(rid='NEW',quantity=4,approved='2026-07-16',status='completed',completed='2026-07-20',completion='Delivered'))
+        self.assertEqual(self.result()['issues'],[])
+        self.assertEqual(self.result()['assumed_sellable_units'],4)
+
+    def test_complete_inspection_does_not_clear_multiple_returns(self):
+        self.order(quantity=4);self.load(self.data(),self.data(rid='R2'))
+        save_recovery(self.db,dict(item_id='100',effective_on='2026-07-22',sellable_units=1,missing_units=3))
+        r=self.result()
+        self.assertIn('Multiple active Return IDs need review',r['issues'])
+        self.assertIn('Return report quantity differs from order',r['issues'])
+
+    def test_corrections_agree_with_return_progress_but_delivery_still_conflicts(self):
+        self.order();self.case.payment(net='0',sale='150',refund='-150',rt='Customer Return')
+        self.load(self.data(status='completed',completed='2026-07-20',completion='Delivered'))
+        source=self.db.execute('SELECT import_id FROM fk_orders').fetchone()[0]
+        for status in ['RETURN_REQUESTED','RETURNED','DELIVERED','CANCELLED']:
+            with self.subTest(status=status):
+                save_status_correction(self.db,dict(item_id='100',status=status,effective_on='2026-07-22',notes='Confirmed',source_import_id=source))
+                r=self.result()
+                self.assertEqual('Order correction conflicts with active return report' in r['issues'],status in ('DELIVERED','CANCELLED'))
 
     def test_unmatched_returns_link_when_order_arrives(self):
         saved=self.load(self.data());self.assertEqual(len(saved['return_checks']),1)

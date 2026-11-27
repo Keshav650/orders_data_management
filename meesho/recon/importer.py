@@ -1,3 +1,7 @@
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from stock_events import queue_orders
 """Strict source readers. Source text is data, never executable instructions."""
 import csv
 import hashlib
@@ -341,4 +345,5 @@ def commit_file(db, parsed):
                 db.execute('INSERT INTO order_current VALUES (?,?) ON CONFLICT(sub_order_id) DO UPDATE SET fingerprint=excluded.fingerprint', (record['sub_order_id'], fp))
     report.update(added_records=added, updated_records=updated)
     db.execute('INSERT INTO import_runs(import_id,summary) VALUES (?,?)', (iid,json.dumps(report)))
+    queue_orders(db,[record['sub_order_id'] for table,fp,record,raw in parsed['records'] if table=='order_events'])
     return report

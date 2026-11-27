@@ -3,6 +3,7 @@ import json
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from marketplace_costs import inventory_costs
 
 from .importer import day, money
 from .costing import sku_key, purchase_cost, packaging_cost
@@ -101,6 +102,7 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
     cutoff_days = int(settings.get('cutoff_days', '14'))
     
     as_of = day(as_of or date.today().isoformat())
+    dispatch_cost = inventory_costs(db, 'amazon', as_of)
     cutoff = (date.fromisoformat(as_of) - timedelta(days=cutoff_days)).isoformat()
     
     earliest_order, latest_order = db.execute('SELECT MIN(purchase_date), MAX(purchase_date) FROM orders').fetchone()
@@ -251,12 +253,25 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
             order_packaging_val = order_packaging
 
         # Product purchase costs for each item
-        item_costs = []
+        item_costs, item_units, item_cost_sources, initial_prices = [], [], [], []
         for it in items:
             key_sku = sku_key(it['sku'])
             u_cost, c_source, initial_cost = purchase_cost(versions, key_sku, it['purchase_date'])
-            if is_cancelled or (rec_state == 'sellable' and final_status in ('RTO', 'RETURN')):
+            external = str(it.get('fulfillment_channel') or '').upper() in ('AFN','AMAZON') or 'AMAZON' in str(it.get('fulfilled_by') or '').upper()
+            shared = dispatch_cost(it['order_item_id'],it['purchase_date'],final_status,
+                                   external_stock=external,quantity=it['quantity'])
+            if shared is not None:
+                u_cost = rounded(Decimal(shared['total'])/it['quantity']) if shared['total'] is not None else None
+                initial_cost = False
+            if is_cancelled:
                 it_pc = 0
+            elif shared is not None and 'retained_total' in shared:
+                it_pc = shared['retained_total']
+            elif rec_state == 'sellable' and final_status in ('RTO', 'RETURN'):
+                it_pc = 0
+            elif shared is not None:
+                it_pc = shared['total']
+                if shared.get('issue') and shared['issue'] not in row_issues:row_issues.append(shared['issue'])
             elif u_cost is None:
                 it_pc = None
             else:
@@ -265,6 +280,9 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
                     cost_val = cost_val / gst_factor
                 it_pc = rounded(cost_val)
             item_costs.append(it_pc)
+            item_units.append(u_cost)
+            item_cost_sources.append(shared['source'] if shared is not None else 'marketplace')
+            initial_prices.append(initial_cost)
 
         if any(c is None for c in item_costs):
             order_product_cost = None
@@ -486,12 +504,13 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
             'safet': safet_claims,
             'taxes': taxes if not selected_skus else sum(it_taxes[i] for i in active_indices),
             'tcs_tds': tcs_tds if not selected_skus else sum(it_tcs_tds[i] for i in active_indices),
-            'unit_cost': purchase_cost(versions, sku_key(items[0]['sku']), items[0]['purchase_date'])[0] if n_items == 1 else None,
+            'unit_cost': item_units[0] if n_items == 1 else None,
             'product_cost': order_row_product_cost,
             'packaging': order_row_packaging,
             'contribution': order_row_contribution,
             'costs_missing': order_costs_missing,
-            'initial_cost_applied': any(purchase_cost(versions, sku_key(it['sku']), it['purchase_date'])[2] for it in items),
+            'initial_cost_applied': any(initial_prices),
+            'cost_sources': sorted({item_cost_sources[i] for i in active_indices}),
             'recovery': rec_state,
             'recovery_note': rec_data.get('note', ''),
             'returns_info': ret_list,
@@ -508,6 +527,7 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
                     'quantity': it['quantity'],
                     'item_price': it['item_price'],
                     'product_cost': item_costs[i],
+                    'cost_source': item_cost_sources[i],
                     'packaging': it_packaging_shares[i],
                     'settlement': it_trans_totals[i],
                     'contribution': it_contributions[i]

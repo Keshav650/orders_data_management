@@ -18,6 +18,8 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from selling_accounts import Accounts
 from data_paths import database,check_default
+from stock_events import after_import
+from return_components import component_details, save_component_details
 
 from recon.database import connect
 from recon.engine import (
@@ -33,6 +35,7 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
     with connect(db_path):
         pass
     accounts=Accounts(db_path,'amazon')
+    if Path(db_path).resolve()==database('amazon').resolve():threading.Thread(target=lambda:after_import('amazon',db_path),daemon=True).start()
     pending, pending_lock = {}, threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -66,6 +69,8 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
                     self.send(accounts.list()); return
                 if path == '/api/accounts/backup':
                     self.send(accounts.archive(),content_type='application/zip',filename='amazon-all-accounts.zip');return
+                if path=='/return-components.js':
+                    self.send((ROOT.parent/'return-components.js').read_bytes(),content_type='text/javascript; charset=utf-8');return
                 if path in ('/', '/app.js', '/style.css', '/account-panel.js', '/account-panel.css'):
                     filename={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/account-panel.js':'account-panel.js','/account-panel.css':'account-panel.css'}[path]
                     mime='text/html' if path=='/' else 'text/javascript' if path.endswith('.js') else 'text/css'
@@ -74,7 +79,9 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
                 account,account_db=accounts.request(self.headers,query)
 
                 with connect(account_db) as db:
-                    if path == '/api/report':
+                    if path == '/api/return-components':
+                        self.send(component_details(db,'amazon',account,query.get('id','')))
+                    elif path == '/api/report':
                         self.send(report(db, **{k: v for k, v in query.items() if k in ('start', 'end', 'as_of', 'mode', 'sku', 'skus')}))
                     elif path == '/api/products':
                         self.send(products_list(db, day(query.get('date', date.today().isoformat()))))
@@ -198,7 +205,7 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
                             db.commit()
                             for token in body['tokens']:
                                 del pending[token]
-                        self.send({'imported': results})
+                        self.send({'imported': results,'stock':after_import('amazon',db_path)})
 
                     elif path == '/api/import/scan-load':
                         file_path = Path(body['path'])
@@ -208,7 +215,7 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
                         parsed = parse_file(file_path.name, payload, body.get('kind'), body.get('effective_date', '0001-01-01'))
                         result = commit_file(db, parsed)
                         db.commit()
-                        self.send({'imported': result})
+                        self.send({'imported': result,'stock':after_import('amazon',db_path)})
 
                     elif path == '/api/products/create':
                         create_product(db, body)
@@ -230,6 +237,9 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
                         db.commit()
                         self.send({'saved': True})
 
+                    elif path == '/api/return-components':
+                        save_component_details(db,'amazon',account,body)
+                        self.send({'saved': True})
                     elif path == '/api/recovery':
                         save_recovery(db, body)
                         db.commit()

@@ -8,20 +8,52 @@ import subprocess
 import sys
 import threading
 import time
+import io
+import zipfile
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError,URLError
 from urllib.request import Request,build_opener,ProxyHandler
 from data_paths import PROJECT,data_root,backup_root,database,check_default
+from manage_data import full_backup
+from inventory.backups import Backups
 
 PORT=8790
 SERVICES={
  'amazon':dict(name='Amazon',port=8775,route='/api/accounts',description='Orders, settlements, advertising and profit.',letter='a'),
  'flipkart':dict(name='Flipkart',port=8770,route='/api/accounts',description='Orders, returns, settlements and payment review.',letter='f'),
  'meesho':dict(name='Meesho',port=8765,route='/api/accounts',description='Orders, payments, costs and reconciliation.',letter='m'),
- 'inventory':dict(name='Inventory',port=8780,route='/api/meta',description='Master products, shared stock, bundles and backups.',letter='i'),
+ 'inventory':dict(name='Stock & Accounts',port=8780,route='/api/meta',description='Shared stock, purchases, supplier payments and business expenses.',letter='s'),
 }
+
+def stock_backups():
+    return Backups(database('inventory'),Path(os.environ.get('INVENTORY_BACKUP_DIR',str(backup_root()/'inventory'))))
+
+def backup_status():
+    root=backup_root()/'all-databases';latest=None
+    for manifest in sorted(root.glob('*/manifest.json'),reverse=True):
+        if not manifest.resolve().is_relative_to(root.resolve()):continue
+        try:
+            value=json.loads(manifest.read_text(encoding='utf-8'));files=value['files']
+            if not files:continue
+            latest=dict(directory=str(manifest.parent),saved_at=value['created_at'],databases=len(files));break
+        except (OSError,ValueError,KeyError,TypeError):continue
+    return dict(directory=str(backup_root()),latest=latest,stock=stock_backups().status(),remote_sync_verified=False)
+
+def backup_archive():
+    latest=backup_status()['latest']
+    if not latest:raise ValueError('Create a full workspace backup first')
+    folder=Path(latest['directory']);manifest=folder/'manifest.json';value=json.loads(manifest.read_text(encoding='utf-8'))
+    output=io.BytesIO()
+    with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:
+        archive.write(manifest,'manifest.json')
+        for relative in value['files']:
+            source=(folder/relative).resolve()
+            if not source.is_relative_to(folder.resolve()):raise ValueError('Invalid backup manifest path')
+            archive.write(source,Path(relative).as_posix())
+    return output.getvalue()
 
 class Services:
     def __init__(self,root=PROJECT,timeout=60):
@@ -106,9 +138,11 @@ def make_server(port=PORT,manager=None):
     manager=manager or Services();token=secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
         def setup(self):super().setup();self.connection.settimeout(30)
-        def send(self,value,status=200,kind='application/json; charset=utf-8'):
+        def send(self,value,status=200,kind='application/json; charset=utf-8',filename=None):
             payload=json.dumps(value).encode() if isinstance(value,(dict,list)) else value
-            self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'");self.end_headers()
+            self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'")
+            if filename:self.send_header('Content-Disposition',f'attachment; filename="{filename}"')
+            self.end_headers()
             try:self.wfile.write(payload)
             except (BrokenPipeError,ConnectionError):pass
         def allowed(self,post=False):
@@ -125,6 +159,15 @@ def make_server(port=PORT,manager=None):
             path=self.path.split('?',1)[0]
             if path=='/api/meta':self.send(dict(app='business-workspace',token=token));return
             if path=='/api/status':self.send(manager.status());return
+            if path.startswith('/api/backup/'):
+                try:
+                    if path=='/api/backup/status':self.send(backup_status());return
+                    if path=='/api/backup/download':self.send(backup_archive(),kind='application/zip',filename='workspace-backup.zip');return
+                    if path=='/api/backup/stock/download':
+                        backups=stock_backups();name=backups.status().get('file','')
+                        if not name or Path(name).name!=name:raise ValueError('Create a Stock & Accounts snapshot first')
+                        self.send((backups.directory/name).read_bytes(),kind='application/octet-stream',filename='stock-accounts-backup.sqlite3');return
+                except (OSError,ValueError,KeyError,TypeError,sqlite3.Error) as exc:self.send(dict(error=str(exc)),400);return
             if path in ('/','/app.js','/style.css'):
                 name='index.html' if path=='/' else path[1:];mime='text/html' if path=='/' else 'text/javascript' if path.endswith('.js') else 'text/css'
                 self.send((PROJECT/'workspace_static'/name).read_bytes(),kind=mime+'; charset=utf-8');return
@@ -137,12 +180,14 @@ def make_server(port=PORT,manager=None):
                 body=json.loads(self.rfile.read(size))
                 if not isinstance(body,dict):raise ValueError('Expected an object')
                 if self.path=='/api/start':self.send(manager.start([body['service']] if body.get('service') else None))
+                elif self.path=='/api/backup/all':self.send(full_backup())
+                elif self.path=='/api/backup/stock':self.send(stock_backups().create())
                 elif self.path=='/api/stop-apps':self.send(manager.stop_apps([body['service']]) if body.get('service') else manager.stop_apps())
                 elif self.path=='/api/stop':
                     if body.get('stop_apps'):manager.stop_apps()
                     self.send(dict(stopped=True));threading.Thread(target=self.server.shutdown,daemon=True).start()
                 else:self.send(dict(error='Not found'),404)
-            except (ValueError,KeyError,TypeError) as exc:self.send(dict(error=str(exc)),400)
+            except (OSError,ValueError,KeyError,TypeError,sqlite3.Error) as exc:self.send(dict(error=str(exc)),400)
     server=ThreadingHTTPServer(('127.0.0.1',port),Handler);server.daemon_threads=True;server.manager=manager
     return server
 

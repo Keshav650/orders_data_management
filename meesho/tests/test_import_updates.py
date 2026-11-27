@@ -29,6 +29,16 @@ class ImportUpdateTests(unittest.TestCase):
     def result(self):
         return report(self.db,start='2026-07-01',end='2026-07-31',as_of='2026-09-18',mode='custom')
 
+    def test_order_import_and_stock_task_commit_or_rollback_together(self):
+        from stock_events import pending_jobs
+        commit_file(self.db,self.orders('READY_TO_SHIP'))
+        self.assertEqual(json.loads(pending_jobs(self.db)[0][1]),['order1'])
+        self.db.rollback()
+        self.assertFalse(pending_jobs(self.db))
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM order_events').fetchone()[0],0)
+        commit_file(self.db,self.orders('SHIPPED'));self.db.commit()
+        self.assertEqual(len(pending_jobs(self.db)),1)
+
     def test_orders_latest_upload_replaces_status_quantity_and_date(self):
         commit_file(self.db,self.orders('CANCELLED'))
         r=commit_file(self.db,self.orders('DELIVERED',2))

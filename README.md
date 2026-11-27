@@ -8,7 +8,7 @@ and **Stop** buttons to manage the apps. Its cards show live status,
 selling-account counts and links to each app. Already-running apps are reused.
 
 The apps retain their own ports: Amazon **8775**, Flipkart **8770**, Meesho
-**8765**, Inventory **8780**. A busy port occupied by another service is reported
+**8765**, Stock & Accounts **8780**. A busy port occupied by another service is reported
 without replacing that service. Working databases stay in the central data folder.
 
 Closing a browser tab leaves the apps running. Use **Stop local apps** on the
@@ -19,11 +19,12 @@ data folder's **logs** subfolder.
 
 These applications are developed separately:
 
-- **Shared Inventory:** `inventory/`. Master catalogue, shared warehouse stock,
+- **Stock & Accounts:** `inventory/`. Master catalogue, shared warehouse stock,
   account-specific bundle mappings and stock movements. Double-click
   `inventory/start.bat` to open http://127.0.0.1:8780. The working database lives
   under LocalAppData, with verified snapshots in the workspace's OneDrive folder.
-  Marketplace stock synchronization, purchases and supplier payments are later stages.
+  Includes purchases, invoice attachments, supplier payments, expenses, reservations,
+  reviewed marketplace stock sync and business reports. See inventory/README.md.
 
 - **Meesho:** `meesho/`. Existing application, database, frontend, styles,
   sample files, backups, tests and launch scripts are all here.
@@ -49,3 +50,6 @@ account selector; existing data remains in Main account. See
 All working databases now use one local data root outside OneDrive. Use
 **open_data_folder.bat** to open it, and **backup_all_data.bat** to create a
 verified full backup. See [DATA_STORAGE.md](DATA_STORAGE.md) for locations and recovery.
+
+Manage manual backups, full backup downloads and recovery guidance from the main
+Business Workspace home page. Automatic app snapshots continue unchanged.

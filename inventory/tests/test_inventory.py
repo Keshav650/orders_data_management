@@ -1,4 +1,5 @@
 import json
+import base64
 import sqlite3
 import tempfile
 import threading
@@ -61,6 +62,15 @@ class StockTests(unittest.TestCase):
         self.assertEqual((self.row()['sellable'],self.row()['damaged']),(7,3))
         self.post(kind='writeoff',items=[dict(product_id=self.a,quantity=2,bucket='damaged')],when='2026-01-03')
         self.assertEqual((self.row()['sellable'],self.row()['damaged']),(7,1))
+    def test_damaged_adjustment_does_not_increase_sellable_or_listing_availability(self):
+        self.post(qty=10)
+        listing=self.listing(components=[dict(product_id=self.a,units=1)])
+        for date,quantity,damaged in [('2026-01-02',2,2),('2026-01-03',-1,1)]:
+            self.post(kind='adjustment',when=date,items=[dict(product_id=self.a,quantity=quantity,bucket='damaged')])
+            row=self.row()
+            self.assertEqual((row['sellable'],row['available'],row['damaged']),(10,10,damaged))
+            listing_row=next(item for item in snapshot(self.db)['listings'] if item['id']==listing)
+            self.assertEqual(listing_row['can_fulfil'],10)
     def test_backdated_shortage_rejected_even_when_current_stock_sufficient(self):
         self.post(when='2026-01-10')
         with self.assertRaises(ValueError):self.post(kind='adjustment',qty=-1,when='2026-01-05')
@@ -142,7 +152,7 @@ class HttpTests(unittest.TestCase):
             try:
                 meta=json.load(h.open(url+'/api/meta'));token=meta['token']
                 self.assertIn('data_root',meta)
-                for path in ('/','/app.js','/style.css','/api/stock','/api/export','/api/backup/status'):
+                for path in ('/','/app.js','/business.js','/style.css','/api/stock','/api/business','/api/export','/api/backup/status'):
                     with h.open(url+path) as response:self.assertEqual(response.status,200)
                 value=dict(sku='A',name='A',unit='piece')
                 with self.assertRaises(HTTPError) as error:post('/api/product',value)
@@ -156,6 +166,17 @@ class HttpTests(unittest.TestCase):
                 payload=dict(kind='opening',items=[dict(product_id=result['id'],quantity=5)],reference='COUNT',occurred_on='2026-01-01',request_id='HTTP1')
                 with post('/api/movement',payload,token) as response:self.assertTrue(json.load(response)['saved'])
                 self.assertEqual(json.load(h.open(url+'/api/stock'))['products'][0]['sellable'],5)
+                with self.assertRaises(HTTPError) as error:post('/api/business',dict(action='supplier'))
+                self.assertEqual(error.exception.code,403);error.exception.close()
+                supplier=dict(action='supplier',name='HTTP Supplier',request_id='HTTP-S',reference='SUP1',occurred_on='2026-01-01')
+                with post('/api/business',supplier,token) as response:self.assertTrue(json.load(response)['saved'])
+                business=json.load(h.open(url+'/api/business'));self.assertEqual(business['suppliers'][0]['name'],'HTTP Supplier')
+                csv=base64.b64encode(b'sku,quantity,rate\nA,2,10\n').decode()
+                with post('/api/bill/preview',dict(filename='bill.csv',attachment=csv),token) as response:self.assertEqual(json.load(response)['items'][0]['quantity'],'2')
+                with patch('app.marketplace_stock.apply',return_value=dict(results=[{'key':'posted'}],saved=1)):
+                    with post('/api/marketplace/apply',dict(since='2026-01-01',items=[{'key':'posted'}]),token) as response:
+                        value=json.load(response);self.assertEqual(value['saved'],1);self.assertEqual(value['results'][0]['key'],'posted')
+                self.assertFalse(json.load(h.open(url+'/api/stock-sync'))['enabled'])
             finally:
                 server.backup_stop.set();server.shutdown();server.server_close();thread.join();server.backup_thread.join(10)
 

@@ -4,6 +4,9 @@ import tempfile
 import threading
 import time
 import unittest
+import io
+import zipfile
+import sqlite3
 from pathlib import Path
 from unittest.mock import Mock,patch
 from urllib.request import Request,build_opener,ProxyHandler
@@ -54,6 +57,22 @@ class ServiceTests(unittest.TestCase):
                         if child.poll() is None:child.terminate();child.wait(timeout=8)
 
 class HubHttpTests(unittest.TestCase):
+    def test_workspace_backups_do_not_require_running_apps(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);central=root/'data';cloud=root/'backups';path=central/'inventory/inventory.sqlite3';path.parent.mkdir(parents=True)
+            with sqlite3.connect(path) as db:db.execute('CREATE TABLE example(value TEXT)');db.execute("INSERT INTO example VALUES ('saved')")
+            db.close()
+            from manage_data import full_backup
+            result=full_backup(central,cloud)
+            with patch('workspace_hub.backup_root',return_value=cloud),patch('workspace_hub.database',return_value=path):
+                status=hub.backup_status();self.assertEqual(status['latest']['databases'],1)
+                with zipfile.ZipFile(io.BytesIO(hub.backup_archive())) as archive:
+                    self.assertIn('inventory/inventory.sqlite3',archive.namelist());self.assertIn('manifest.json',archive.namelist())
+                snapshot=hub.stock_backups().create();self.assertTrue(snapshot['ok'])
+                self.assertTrue(hub.backup_status()['stock']['ok'])
+                manifest=Path(result['directory'])/'manifest.json';value=json.loads(manifest.read_text());value['files']={'../../escape.sqlite3':{}};manifest.write_text(json.dumps(value))
+                with self.assertRaises(ValueError):hub.backup_archive()
+
     def test_status_links_and_mutation_protection(self):
         manager=Mock();manager.status.return_value=dict(app='business-workspace',services=[]);manager.start.return_value=dict(starting=True);manager.stop_apps.return_value=dict(stopped=[],errors={})
         server=hub.make_server(0,manager);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();http=build_opener(ProxyHandler({}));url=f'http://127.0.0.1:{server.server_port}'
@@ -72,6 +91,11 @@ class HubHttpTests(unittest.TestCase):
             self.assertEqual(error.exception.code,403);error.exception.close()
             with post(token) as r:self.assertTrue(json.load(r)['starting'])
             manager.start.assert_called_once_with(None)
+            with patch('workspace_hub.full_backup',return_value=dict(databases=4,verified=True)) as backup:
+                with self.assertRaises(HTTPError) as error:http.open(Request(url+'/api/backup/all',data=b'{}',headers={'Content-Type':'application/json'}))
+                self.assertEqual(error.exception.code,403);error.exception.close();backup.assert_not_called()
+                with http.open(Request(url+'/api/backup/all',data=b'{}',headers={'Content-Type':'application/json','X-Workspace-Token':token})) as r:self.assertEqual(json.load(r)['databases'],4)
+                backup.assert_called_once_with()
         finally:server.shutdown();server.server_close();thread.join()
 
 if __name__=='__main__':unittest.main()
