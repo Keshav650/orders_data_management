@@ -177,6 +177,7 @@ class AmazonReconciliationTests(unittest.TestCase):
         rep1 = report(self.db, start='2026-09-01', end='2026-09-30', as_of='2026-10-01', mode='custom')
         ord1 = rep1['orders'][0]
         self.assertEqual(ord1['product_cost'], 0)
+        self.assertFalse(ord1['return_inspected'])
         self.assertEqual(ord1['packaging'], 500)
 
         # Mark as damaged -> product cost should be retained (150.00 = 15000 paise)
@@ -186,6 +187,7 @@ class AmazonReconciliationTests(unittest.TestCase):
         rep2 = report(self.db, start='2026-09-01', end='2026-09-30', as_of='2026-10-01', mode='custom')
         ord2 = rep2['orders'][0]
         self.assertEqual(ord2['product_cost'], 15000)
+        self.assertTrue(ord2['return_inspected'])
 
     def test_rto_unreversed_easy_ship_fee_flagged(self):
         self.db.execute(

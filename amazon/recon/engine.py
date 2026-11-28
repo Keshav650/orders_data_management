@@ -175,8 +175,14 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
     # Recoveries lookup
     recovery_rows = [dict(r) for r in db.execute('SELECT * FROM recovery_events WHERE effective_date<=? ORDER BY effective_date, id', (as_of,))]
     order_recoveries = {}
+    item_recoveries = {}
+    whole_order_recoveries = {}
     for r in recovery_rows:
         order_recoveries[r['order_id']] = r
+        if r['order_item_id']:
+            item_recoveries[r['order_id'],r['order_item_id']]=r
+        else:
+            whole_order_recoveries[r['order_id']]=r
 
     # Cost versions lookup
     versions = defaultdict(list)
@@ -239,6 +245,11 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
 
         default_rec = 'sellable'
         rec_state = rec_data.get('state', default_rec) if final_status in ('RTO', 'RETURN') else None
+        explicit_order_recovery=whole_order_recoveries.get(oid,{})
+        return_inspected=final_status in ('RTO','RETURN') and all(
+            max((explicit_order_recovery,item_recoveries.get((oid,it['order_item_id']),{})),
+                key=lambda r:(r.get('effective_date',''),r.get('id',0))).get('state')
+            in ('sellable','damaged','lost') for it in items)
 
         # Packaging cost: charged once per order shipment
         if is_cancelled:
@@ -512,6 +523,7 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
             'initial_cost_applied': any(initial_prices),
             'cost_sources': sorted({item_cost_sources[i] for i in active_indices}),
             'recovery': rec_state,
+            'return_inspected': return_inspected,
             'recovery_note': rec_data.get('note', ''),
             'returns_info': ret_list,
             'ship_city': items[0].get('ship_city', ''),

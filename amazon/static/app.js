@@ -9,7 +9,8 @@ const fmtDate = v => !v ? '—' : v === '0001-01-01' ? 'All order dates' : new D
 
 let data, currentPage = 'dashboard', productRows = [], previews = [], tablePage = 0, productPage = 0, returnsPage = 0;
 let search = '', statusFilter = '', paymentFilter = '', orderFilter = '', productSearch = '', productCompleteness = '', productStatus = 'active';
-let returnDeliveryFilter = '', returnSearch = '';
+const returnFilters={inspection:'Needs inspection',inspected:'Inspected',delivered:'Received / Delivered',waiting:'Receipt unconfirmed'};
+let returnDeliveryFilter = 'inspection', returnSearch = '';
 let selectedSkus = [], draftSkus = new Set(), lastImportSummary = '';
 
 const pageNames = {
@@ -68,7 +69,7 @@ async function navigate(page) {
   search = '';
   statusFilter = '';
   paymentFilter = '';
-  returnDeliveryFilter = '';
+  returnDeliveryFilter = 'inspection';
   returnSearch = '';
   history.replaceState(null, '', '#' + page);
   if (['dashboard', 'performance', 'orders', 'awaiting', 'returns', 'reconciliation'].includes(page)) {
@@ -347,7 +348,8 @@ function renderPerformance() {
 function renderReturns() {
   const allReturns = data.orders.filter(o => o.status === 'RTO' || o.status === 'RETURN' || (o.returns_info && o.returns_info.length > 0));
   const deliveredCount = allReturns.filter(o => o.returns_info && o.returns_info.some(r => r.delivery_date)).length;
-  const inTransitCount = allReturns.length - deliveredCount;
+  const inspectedCount = allReturns.filter(o => o.return_inspected).length;
+  const waitingCount = allReturns.filter(o => !o.return_inspected && !o.returns_info?.some(r => r.delivery_date)).length;
 
   $('#content').innerHTML = context() +
     `<div class="mini-grid">` +
@@ -358,19 +360,19 @@ function renderReturns() {
     `<div class="details">${returnDeliveryFilter === 'delivered' ? '✓ Filter active (click to reset)' : 'Click to filter received'}</div>` +
     `</div>` +
     `<div class="interactive ${returnDeliveryFilter === 'waiting' ? 'active' : ''}" data-return-filter="waiting" role="button" tabindex="0">` +
-    `<span>In-Transit to Seller</span><strong class="warn">${number(inTransitCount)}</strong>` +
+    `<span>Receipt unconfirmed</span><strong class="warn">${number(waitingCount)}</strong>` +
     `<div class="details">${returnDeliveryFilter === 'waiting' ? '✓ Filter active (click to reset)' : 'Click to filter waiting'}</div>` +
     `</div>` +
     `</div>` +
-    `<div class="notice info">All returned and RTO goods default to <b>Resellable (In Stock)</b> with <b>₹0 product cost charged</b>. Packaging is retained. Check <b>In-Transit</b> vs <b>Delivered</b> dates to monitor returned inventory.</div>` +
+    `<div class="notice info">All returned and RTO goods default to <b>Resellable (In Stock)</b> with <b>₹0 product cost charged</b>. Packaging is retained. Save the actual disposition to move a return from <b>Needs inspection</b> to <b>Inspected</b>.</div>` +
     `<section class="panel">` +
     `<div class="panel-head"><div><h2>Returns & RTO management</h2><p>Click any Order ID to view details, or use the quick action buttons to mark damaged items.</p></div></div>` +
     `<div class="toolbar">` +
     `<input type="search" id="return-search" placeholder="Search order ID, SKU, tracking AWB…" value="${escapeHTML(returnSearch)}">` +
     `<select id="return-delivery-filter">` +
-    `<option value="">All return logistics (${number(allReturns.length)})</option>` +
+    `<option value="">All returns (${number(allReturns.length)})</option><option value="inspection" ${returnDeliveryFilter === 'inspection' ? 'selected' : ''}>Needs inspection (${number(allReturns.length-inspectedCount)})</option><option value="inspected" ${returnDeliveryFilter === 'inspected' ? 'selected' : ''}>Inspected (${number(inspectedCount)})</option>` +
     `<option value="delivered" ${returnDeliveryFilter === 'delivered' ? 'selected' : ''}>Received / Delivered (${number(deliveredCount)})</option>` +
-    `<option value="waiting" ${returnDeliveryFilter === 'waiting' ? 'selected' : ''}>Still waiting / In-transit (${number(inTransitCount)})</option>` +
+    `<option value="waiting" ${returnDeliveryFilter === 'waiting' ? 'selected' : ''}>Receipt unconfirmed (${number(waitingCount)})</option>` +
     `</select>` +
     `${(returnDeliveryFilter || returnSearch) ? `<button class="secondary-btn" id="clear-return-filter">Clear filter</button>` : ''}` +
     `</div>` +
@@ -384,7 +386,9 @@ function renderReturnsTable() {
   const ordersWithReturns = allReturns.filter(o => {
     const isDelivered = o.returns_info && o.returns_info.some(r => r.delivery_date);
     if (returnDeliveryFilter === 'delivered' && !isDelivered) return false;
-    if (returnDeliveryFilter === 'waiting' && isDelivered) return false;
+    if (returnDeliveryFilter === 'waiting' && (isDelivered || o.return_inspected)) return false;
+    if (returnDeliveryFilter === 'inspection' && o.return_inspected) return false;
+    if (returnDeliveryFilter === 'inspected' && !o.return_inspected) return false;
     if (returnSearch) {
       const q = returnSearch.toLowerCase();
       const matchOrder = (o.amazon_order_id || '').toLowerCase().includes(q);
@@ -410,13 +414,13 @@ function renderReturnsTable() {
       const isSellable = o.recovery === 'sellable' || !o.recovery;
       const deliveryStatus = ret.delivery_date ?
         `<span class="badge green">Delivered: ${fmtDate(ret.delivery_date)}</span>` :
-        (ret.return_date ? `<span class="badge warn">In-transit (Not received)</span>` : '');
+        (ret.return_date ? `<span class="badge warn">Receipt unconfirmed</span>` : '');
       return `<tr>` +
         `<td><button class="id-button" data-order="${escapeHTML(o.amazon_order_id)}">${escapeHTML(o.amazon_order_id)}</button></td>` +
         `<td class="sku">${escapeHTML(o.sku)}</td>` +
         `<td class="nowrap">${fmtDate(o.purchase_date)}</td>` +
         `<td>${badge(o.status)}</td>` +
-        `<td>${ret.return_type ? badge(ret.return_type) : ''} ${deliveryStatus}<div class="details">${escapeHTML(ret.return_reason || 'Return record')}${ret.tracking_id ? ` · AWB: ${escapeHTML(ret.tracking_id)}` : ''}</div></td>` +
+        `<td>${ret.return_type ? badge(ret.return_type) : ''} ${o.return_inspected?'<span class="badge green">Inspected</span>':deliveryStatus}<div class="details">${escapeHTML(ret.return_reason || 'Return record')}${ret.tracking_id ? ` · AWB: ${escapeHTML(ret.tracking_id)}` : ''}</div></td>` +
         `<td>${badge(o.recovery || 'sellable')}</td>` +
         `<td class="num">${inr(o.settlement)}</td>` +
         `<td class="num">${inr(o.product_cost)}</td>` +
@@ -430,7 +434,7 @@ function renderReturnsTable() {
     }).join('') || '<tr><td colspan="9" class="empty">No returns match the selected filter.</td></tr>'}` +
     `</tbody></table></div>` +
     `<div class="pager">` +
-    `<span>${number(ordersWithReturns.length)} returned/RTO items ${returnDeliveryFilter ? `(${returnDeliveryFilter === 'delivered' ? 'Received / Delivered' : 'Still waiting / In-transit'})` : ''}</span>` +
+    `<span>${number(ordersWithReturns.length)} returned/RTO items ${returnDeliveryFilter ? `(${returnFilters[returnDeliveryFilter]})` : ''}</span>` +
     `<div><button data-returns-page="-1" ${returnsPage === 0 ? 'disabled' : ''}>←</button> ${returnsPage + 1} / ${Math.max(1, Math.ceil(ordersWithReturns.length / per))} <button data-returns-page="1" ${(returnsPage + 1) * per >= ordersWithReturns.length ? 'disabled' : ''}>→</button></div>` +
     `</div>`;
 }
@@ -646,7 +650,7 @@ async function openOrder(id) {
       `<thead><tr><th>Requested</th><th>Delivered to Seller</th><th>Type</th><th>Reason</th><th>Tracking (AWB)</th></tr></thead>` +
       `<tbody>${detail.returns.map(r => `<tr>` +
         `<td>${fmtDate(r.return_date)}</td>` +
-        `<td>${r.delivery_date ? `<span class="badge green">Delivered: ${fmtDate(r.delivery_date)}</span>` : '<span class="badge warn">In-transit (Not received)</span>'}</td>` +
+        `<td>${r.delivery_date ? `<span class="badge green">Delivered: ${fmtDate(r.delivery_date)}</span>` : '<span class="badge warn">Receipt unconfirmed</span>'}</td>` +
         `<td>${badge(r.return_type)}</td>` +
         `<td>${escapeHTML(r.return_reason || '—')}</td>` +
         `<td>${escapeHTML(r.tracking_id || '—')}</td>` +
