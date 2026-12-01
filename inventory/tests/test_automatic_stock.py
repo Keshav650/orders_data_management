@@ -72,7 +72,7 @@ class AutomaticStockTests(unittest.TestCase):
             ]):
                 lookup=inventory_costs(self.source,'meesho','2026-01-03')
                 self.assertIsNone(lookup('HISTORICAL','2026-01-01','SHIPPED'))
-                self.assertEqual(lookup('LATER','2026-01-02','SHIPPED')['source'],'inventory_review')
+                self.assertIsNone(lookup('LATER','2026-01-02','SHIPPED'))
                 self.assertEqual(lookup('NEW','2026-01-03','SHIPPED',quantity=2)['total'],40000)
                 review_cutover(self.db,self.root,dict(items=['meesho-main:OPENING'],decision='opening'))
                 review_cutover(self.db,self.root,dict(items=['meesho-main:LATER'],decision='dispatch',dispatch_on='2026-01-03'))
@@ -92,16 +92,20 @@ class AutomaticStockTests(unittest.TestCase):
             source.execute('CREATE TABLE fk_orders(item_id TEXT,order_id TEXT,sku TEXT,quantity INTEGER,status TEXT,ordered_on TEXT,dispatched_on TEXT)')
             source.executemany('INSERT INTO fk_orders VALUES (?,?,?,?,?,?,?)',[
                 ('BEFORE','OD1','FK-SKU',1,'SHIPPED','2026-01-01','2026-01-02'),
-                ('AFTER','OD2','FK-SKU',1,'SHIPPED','2026-01-01','2026-01-03')])
+                ('AFTER','OD2','FK-SKU',1,'READY_TO_SHIP','2026-01-01','2026-01-03'),
+                ('READY','OD3','FK-SKU',1,'READY_TO_SHIP','2026-01-03','')])
         save_listing(self.db,dict(account_id='flipkart-main',seller_sku='FK-SKU',components=[dict(product_id=self.pid,units=1)]))
         with patch('marketplace_stock.today',return_value='2026-01-02'):
             configure_cutover(self.db,{'cutover_on':'2026-01-03'})
             self.assertEqual(automation_status(self.db)['active_cutover'],'')
         with patch('marketplace_stock.today',return_value='2026-01-04'):
-            self.assertEqual(self.worker.run(only_keys={'flipkart-main:BEFORE','flipkart-main:AFTER'})['changed'],1)
+            keys={'flipkart-main:BEFORE','flipkart-main:AFTER','flipkart-main:READY'}
+            self.assertEqual(self.worker.run(only_keys=keys)['changed'],2)
+            self.assertEqual(self.worker.run(only_keys=keys)['changed'],0)
             self.assertFalse(cutover_queue(self.db,self.root)['rows'])
-        row=self.db.execute("SELECT closed_on,reference FROM reservations WHERE account_id='flipkart-main'").fetchone()
-        self.assertEqual(tuple(row),('2026-01-03','MARKET:flipkart-main:AFTER'))
+        rows=self.db.execute("SELECT closed_on,reference FROM reservations WHERE account_id='flipkart-main' ORDER BY reference")
+        self.assertEqual([tuple(r) for r in rows],[('2026-01-03','MARKET:flipkart-main:AFTER'),(None,'MARKET:flipkart-main:READY')])
+        self.assertEqual((self.balance()['sellable'],self.balance()['reserved']),(19,1))
     def test_cutoff_pause_and_new_mapping_never_replay_old_history(self):
         self.order(when='2025-12-31',status='SHIPPED');self.assertEqual(self.run_sync()['changed'],0)
         self.order(status='SHIPPED');configure_automation(self.db,dict(enabled=False,start_on='2026-01-01'))
@@ -113,6 +117,16 @@ class AutomaticStockTests(unittest.TestCase):
         self.order(key='NEW',sku='New Listing',when='2026-01-03',status='SHIPPED');self.run_sync()
         self.assertEqual(self.balance()['sellable'],17)
         self.assertTrue(automation_status(self.db)['enabled'])
+    def test_amazon_dispatch_matches_unique_sku_ignoring_case(self):
+        folder=self.root/'amazon/data';folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder/'amazon.sqlite3')) as source,source:
+            source.execute('CREATE TABLE orders(order_item_id,amazon_order_id,sku,quantity,order_status,purchase_date,fulfillment_channel,fulfilled_by)')
+            source.execute("INSERT INTO orders VALUES ('item','order','BRUSH-X',1,'SHIPPED','2026-01-03','Merchant','Merchant')")
+        save_listing(self.db,dict(account_id='amazon-main',seller_sku='brush-x',components=[dict(product_id=self.pid,units=1)]))
+        self.assertEqual(self.run_sync()['changed'],1)
+        self.assertEqual(self.run_sync()['changed'],0)
+        self.assertEqual(self.balance()['sellable'],19)
+
     def test_amazon_fulfilled_and_corrected_flipkart_orders_require_evidence(self):
         folder=self.root/'amazon/data';folder.mkdir(parents=True)
         source=sqlite3.connect(folder/'amazon.sqlite3')

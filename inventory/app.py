@@ -113,7 +113,7 @@ def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
                         result=marketplace_stock.configure_automation(db,value)
                         if value['enabled']:threading.Thread(target=run_automatic,daemon=True).start()
                     else:self.send(dict(error='Not found'),404);return
-                if self.path in ('/api/listing','/api/movement') or self.path=='/api/business' and value.get('action')!='update_stock_cost':
+                if self.path in ('/api/listing','/api/movement') or self.path=='/api/business' and value.get('action') not in ('update_stock_cost','link_expense_supplier'):
                     result['stock']=run_automatic()
                 if self.path in ('/api/stock-sync/cutover','/api/stock-sync/cutover/review'):
                     result['stock']=run_automatic()

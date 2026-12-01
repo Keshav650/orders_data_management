@@ -1,4 +1,4 @@
-# Order reconciliation projects
+# Cartwise
 
 ## Start the complete workspace
 
@@ -52,4 +52,4 @@ All working databases now use one local data root outside OneDrive. Use
 verified full backup. See [DATA_STORAGE.md](DATA_STORAGE.md) for locations and recovery.
 
 Manage manual backups, full backup downloads and recovery guidance from the main
-Business Workspace home page. Automatic app snapshots continue unchanged.
+Cartwise home page. Automatic app snapshots continue unchanged.

@@ -66,7 +66,9 @@ class HubHttpTests(unittest.TestCase):
             result=full_backup(central,cloud)
             with patch('workspace_hub.backup_root',return_value=cloud),patch('workspace_hub.database',return_value=path):
                 status=hub.backup_status();self.assertEqual(status['latest']['databases'],1)
-                with zipfile.ZipFile(io.BytesIO(hub.backup_archive())) as archive:
+                content,filename=hub.backup_archive()
+                self.assertRegex(filename,r'^workspace-backup-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-IST\.zip$')
+                with zipfile.ZipFile(io.BytesIO(content)) as archive:
                     self.assertIn('inventory/inventory.sqlite3',archive.namelist());self.assertIn('manifest.json',archive.namelist())
                 snapshot=hub.stock_backups().create();self.assertTrue(snapshot['ok'])
                 self.assertTrue(hub.backup_status()['stock']['ok'])

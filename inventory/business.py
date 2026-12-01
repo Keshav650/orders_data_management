@@ -135,16 +135,26 @@ def report(db,on=None):
             balances[p['account_id']]['balance']-=amount;balances[p['to_account_id']]['balance']+=amount
         if kind=='settlement':fees+=p['fees']
         if kind=='income':income+=amount
+    expense_links={}
+    for (payload,) in db.execute("SELECT payload FROM business_events WHERE kind='link_expense_supplier' AND occurred_on<=? ORDER BY occurred_on,rowid",(on,)):
+        link=json.loads(payload)
+        expense_links[link['expense_id']]=link['supplier_id']
+    linked_expenses={}
     for x in expenses:
         x['paid']=sum(e['payload']['amount'] for e in events if e['kind']=='expense_payment' and e['payload']['expense_id']==x['id'])
         x['outstanding']=x['amount']-x['paid']
         x['packaging_supplies']=x['category'].strip().casefold()=='packaging supplies'
+        x['supplier_id']=expense_links.get(x['id'],x.get('supplier_id'))
+        if x['supplier_id']:linked_expenses.setdefault(x['supplier_id'],[]).append(x)
     suppliers=[]
     for s in db.execute('SELECT * FROM suppliers ORDER BY name'):
         s=dict(s);sid=s['id'];s['billed']=sum(b['total']-b['credit'] for b in bills if b['confirmed'] and b['supplier_id']==sid)
         s['paid']=sum(e['payload']['amount']*(1 if e['kind']=='supplier_payment' else -1) for e in events if e['kind'] in ('supplier_payment','supplier_refund') and e['payload']['supplier_id']==sid)
         s['unallocated']=s['paid']-sum(b['paid']-b['supplier_credit'] for b in bills if b['supplier_id']==sid)
-        s['balance']=s['billed']-s['paid'];suppliers.append(s)
+        linked=linked_expenses.get(sid,[])
+        s['expense_billed']=sum(x['amount'] for x in linked)
+        s['expense_paid']=sum(x['paid'] for x in linked)
+        s['balance']=s['billed']-s['paid']+s['expense_billed']-s['expense_paid'];suppliers.append(s)
     reservations=[]
     for r in db.execute('SELECT r.*,a.name account,l.seller_sku FROM reservations r JOIN accounts a ON a.id=r.account_id JOIN listings l ON l.id=r.listing_id WHERE r.occurred_on<=? ORDER BY r.occurred_on DESC',(on,)):
         r=dict(r);r['state']='allocated' if not r['closed_on'] or r['closed_on']>on else ('dispatched' if r['document_id'] else 'released')
@@ -157,7 +167,7 @@ def report(db,on=None):
     cash_in=sum(e['payload']['amount'] for e in events if e['kind'] in ('owner_in','income','settlement','supplier_refund'))
     cash_out=sum(e['payload']['amount'] for e in events if e['kind'] in ('supplier_payment','expense_payment','owner_out'))
     return dict(as_of=on,bills=bills,suppliers=suppliers,cash_accounts=accounts,expenses=expenses,events=history[::-1],reservations=reservations,returns=returns,
-                totals=dict(cash=sum(a['balance'] for a in accounts),cash_in=cash_in,cash_out=cash_out,supplier_due=sum(max(0,s['balance']) for s in suppliers),supplier_advance=sum(max(0,-s['balance']) for s in suppliers),expense_due=sum(x['outstanding'] for x in expenses),expenses=sum(x['amount'] for x in expenses if not x['packaging_supplies']),packaging_purchases=sum(x['amount'] for x in expenses if x['packaging_supplies']),settlement_fees=fees,other_income=income))
+                totals=dict(cash=sum(a['balance'] for a in accounts),cash_in=cash_in,cash_out=cash_out,supplier_due=sum(max(0,s['balance']) for s in suppliers),supplier_advance=sum(max(0,-s['balance']) for s in suppliers),expense_due=sum(x['outstanding'] for x in expenses if not x['supplier_id']),expenses=sum(x['amount'] for x in expenses if not x['packaging_supplies']),packaging_purchases=sum(x['amount'] for x in expenses if x['packaging_supplies']),settlement_fees=fees,other_income=income))
 
 
 def purchase_lines(db,items,bill_freight=0):
@@ -229,8 +239,8 @@ def write(db,value):
             when=today();scope=eid
             ref=required(value.get('name') if action=='edit_supplier' else value.get('invoice'),
                          'Supplier name' if action=='edit_supplier' else 'Invoice number')
-        elif action=='update_stock_cost':
-            when=today();ref=next_reference(db,'COST',when)
+        elif action in ('update_stock_cost','link_expense_supplier'):
+            when=today();ref=next_reference(db,'COST' if action=='update_stock_cost' else 'LINK',when)
         elif action in ('draft','purchase') and value.get('without_invoice') is True:
             when=dated(value.get('occurred_on'));ref=next_reference(db,'PUR',when)
         else:
@@ -408,6 +418,13 @@ def write(db,value):
                 db.execute('INSERT INTO business_stock VALUES (?,?)',(eid,result['id']));p['document_id']=result['id']
         elif action=='expense':
             p=dict(amount=money(value.get('amount'),'Expense',1),category=required(value.get('category'),'Expense category'),payee=required(value.get('payee'),'Payee'),notes=str(value.get('notes','')))
+            if value.get('supplier_id'):
+                p['supplier_id']=entity('suppliers',value['supplier_id'])['id']
+        elif action=='link_expense_supplier':
+            expense=next((x for x in current['expenses'] if x['id']==value.get('expense_id')),None)
+            if not expense:raise ValueError('Choose an existing expense')
+            supplier_id=entity('suppliers',value['supplier_id'])['id'] if value.get('supplier_id') else None
+            p=dict(expense_id=expense['id'],supplier_id=supplier_id)
         elif action=='allocate_advance':
             amount=money(value.get('amount'),minimum=1);s=next(s for s in current['suppliers'] if s['id']==scope)
             if amount>s['unallocated']:raise ValueError('Allocation exceeds supplier advance')

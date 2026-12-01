@@ -60,6 +60,9 @@ def preview(db,root,since,only_keys=None):
         status=str(row['status'] or '').upper().replace(' ','_');row['issues']=[]
         if status in ('CANCELLED','CANCELED'):action='release'
         elif status in ('SHIPPED','DISPATCHED','DELIVERED'):action='market_dispatch'
+        elif row['platform']=='flipkart' and status=='READY_TO_SHIP' and row['dispatched']:
+            # The orders report can retain Ready to ship after recording dispatch.
+            action='market_dispatch'
         elif status in ('RETURN_REQUESTED','RETURNED','RETURN','RTO','LOST'):
             if row['dispatched']:action='market_dispatch'
             else:action='review';row['issues'].append('Return/lost status alone does not prove warehouse dispatch; check shipping evidence')
@@ -72,7 +75,13 @@ def preview(db,root,since,only_keys=None):
             matches=[r for r in db.execute('SELECT id,seller_sku FROM listings WHERE account_id=?',(row['account_id'],)) if key(r['seller_sku'])==key(row['sku'])]
             listing=matches[0] if len(matches)==1 else None
             if len(matches)>1:row['issues'].append('Multiple mappings match this Meesho SKU; keep one canonical mapping before syncing')
-        else:listing=db.execute('SELECT id FROM listings WHERE account_id=? AND seller_sku=?',(row['account_id'],row['sku'])).fetchone()
+        else:
+            listing=db.execute('SELECT id FROM listings WHERE account_id=? AND seller_sku=?',(row['account_id'],row['sku'])).fetchone()
+            if listing is None and row['platform']=='amazon':
+                matches=db.execute('SELECT id FROM listings WHERE account_id=? AND seller_sku=? COLLATE NOCASE',
+                                   (row['account_id'],row['sku'])).fetchall()
+                if len(matches)==1:listing=matches[0]
+                if len(matches)>1:row['issues'].append('Multiple Amazon mappings differ only by capitalization; use the exact SKU')
         row['listing_id']=listing['id'] if listing else None
         if not listing:row['issues'].append('Map this marketplace SKU first')
         if not isinstance(row['quantity'],int) or row['quantity']<=0:row['issues'].append('Invalid source quantity')

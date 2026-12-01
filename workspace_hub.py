@@ -12,6 +12,7 @@ import io
 import zipfile
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError,URLError
@@ -53,7 +54,9 @@ def backup_archive():
             source=(folder/relative).resolve()
             if not source.is_relative_to(folder.resolve()):raise ValueError('Invalid backup manifest path')
             archive.write(source,Path(relative).as_posix())
-    return output.getvalue()
+    saved_at=datetime.fromisoformat(value['created_at']).astimezone(timezone(timedelta(hours=5,minutes=30)))
+    filename=f'workspace-backup-{saved_at:%Y-%m-%d_%H-%M-%S}-IST.zip'
+    return output.getvalue(),filename
 
 class Services:
     def __init__(self,root=PROJECT,timeout=60):
@@ -162,7 +165,9 @@ def make_server(port=PORT,manager=None):
             if path.startswith('/api/backup/'):
                 try:
                     if path=='/api/backup/status':self.send(backup_status());return
-                    if path=='/api/backup/download':self.send(backup_archive(),kind='application/zip',filename='workspace-backup.zip');return
+                    if path=='/api/backup/download':
+                        archive,filename=backup_archive()
+                        self.send(archive,kind='application/zip',filename=filename);return
                     if path=='/api/backup/stock/download':
                         backups=stock_backups();name=backups.status().get('file','')
                         if not name or Path(name).name!=name:raise ValueError('Create a Stock & Accounts snapshot first')
@@ -193,7 +198,7 @@ def make_server(port=PORT,manager=None):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=PORT);args=parser.parse_args();server=make_server(args.port)
-    print('Business Workspace: http://127.0.0.1:'+str(server.server_port),flush=True)
+    print('Cartwise: http://127.0.0.1:'+str(server.server_port),flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass
     finally:server.server_close()

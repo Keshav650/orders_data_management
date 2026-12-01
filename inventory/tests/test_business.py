@@ -23,6 +23,23 @@ class BusinessTests(unittest.TestCase):
         if confirm:self.post('confirm',bill_id=bid)
         return bid
     def receive(self,bid,qty,**kw):return self.post('receive',bill_id=bid,items=[dict(product_id=self.pid,quantity=qty)],**kw)
+    def test_link_existing_expense_to_supplier_preserves_payments(self):
+        self.post('opening_cash',account_id=self.aid,amount='600')
+        expense=self.post('expense',category='Other',payee='Supplier',amount='300')['id']
+        self.post('expense_payment',account_id=self.aid,expense_id=expense,amount='100')
+        before=report(self.db)
+        self.post('link_expense_supplier',expense_id=expense,supplier_id=self.sid)
+        linked=report(self.db)
+        self.assertEqual(linked['expenses'][0]['supplier_id'],self.sid)
+        self.assertEqual((linked['suppliers'][0]['expense_billed'],linked['suppliers'][0]['expense_paid'],
+                          linked['suppliers'][0]['balance'],linked['totals']['expense_due']),(30000,10000,20000,0))
+        self.assertEqual(linked['totals']['cash'],before['totals']['cash'])
+        self.assertEqual(linked['suppliers'][0]['unallocated'],0)
+        self.post('expense_payment',account_id=self.aid,expense_id=expense,amount='200')
+        paid=report(self.db)
+        self.assertEqual((paid['suppliers'][0]['balance'],paid['totals']['cash']),(0,30000))
+        self.post('link_expense_supplier',expense_id=expense,supplier_id='')
+        self.assertIsNone(report(self.db)['expenses'][0]['supplier_id'])
     def test_packaging_purchases_are_separate_and_payment_reduces_cash(self):
         self.post('opening_cash',account_id=self.aid,amount='6000')
         packaging=self.post('expense',category='Packaging supplies',payee='Box supplier',amount='5000')['id']

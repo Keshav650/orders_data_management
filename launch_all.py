@@ -35,5 +35,5 @@ def main():
             time.sleep(.2)
         else:raise RuntimeError('Workspace startup timed out')
     if not args.no_browser:webbrowser.open(URL)
-    print('Business Workspace: '+URL,flush=True)
+    print('Cartwise: '+URL,flush=True)
 if __name__=='__main__':main()

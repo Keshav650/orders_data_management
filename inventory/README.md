@@ -120,7 +120,9 @@ adding a missing mapping or receipt resolve eligible blocked orders without
 re-uploading reports. Queued orders still respect the global tracking start date.
 Isolated/custom --db marketplace sessions do not modify the production warehouse.
 
-When a report supplies an explicit dispatch date, it is used. Otherwise movements
+When a report supplies an explicit dispatch date, it is used. For Flipkart,
+a populated **Dispatched date** also establishes dispatch when the order
+status still says **Ready to ship**. Otherwise movements
 use the date the status was observed, labelled in history. Shortages, changed
 quantities/SKUs, ambiguous return/lost statuses, manual marketplace corrections
 and Amazon-fulfilled stock remain exceptions. No receipt is inferred from a
@@ -204,7 +206,7 @@ the app shows a warning. There is no automatic snapshot deletion.
 **Local snapshot success does not prove remote upload.** OneDrive must be signed
 in and successfully syncing. Verify the folder/files in OneDrive's cloud view.
 This app cannot check OneDrive's upload state. Existing marketplace apps retain
-their separate selected-account backups. **Back up all apps** on the main Business Workspace home page creates a verified
+their separate selected-account backups. **Back up all apps** on the main Cartwise home page creates a verified
 full-business snapshot on demand. See [DATA_STORAGE.md](../DATA_STORAGE.md).
 
 To recover, copy a snapshot to a separate local path and run:
@@ -234,4 +236,4 @@ restoration and HTTP write protection. The production catalogue starts empty;
 no demonstration stock is written to it.
 
 Manual backup creation, downloads, status and recovery guidance are available on
-the main Business Workspace at http://127.0.0.1:8790, including when this app is stopped.
+the main Cartwise at http://127.0.0.1:8790, including when this app is stopped.

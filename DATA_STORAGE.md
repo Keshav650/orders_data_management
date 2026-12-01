@@ -47,7 +47,7 @@ The common backup destination is:
 
 `C:\Users\kesha\OneDrive\Documents\ChatGPT\order_data_recon\data\backups`
 
-- **Business Workspace → Backups → Back up all apps** creates a verified copy
+- **Cartwise → Backups → Back up all apps** creates a verified copy
   of all working app/account databases, including account registries.
 - Alternatively, double-click **backup_all_data.bat** or run
   `python manage_data.py backup` from this project.

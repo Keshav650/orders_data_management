@@ -42,9 +42,6 @@ def inventory_costs(marketplace_db, platform, as_of):
         reviews={item:(decision,dispatched) for item,decision,dispatched in db.execute(
             'SELECT item_id,decision,dispatch_on FROM marketplace_cutover_reviews WHERE account_id=? AND cutover_on=?',
             (account,cutover))}
-        pending={row[0] for row in db.execute(
-            'SELECT item_id FROM marketplace_cutover_pending WHERE account_id=? AND cutover_on=? AND observed_on<=?',
-            (account,cutover,as_of))}
         snapshots={ref[len(prefix):]:(closed,quantity,total if expected==priced else None)
                    for ref,closed,quantity,total,expected,priced in db.execute("""
             SELECT r.reference,r.closed_on,r.quantity,SUM(c.total_cost),
@@ -85,9 +82,10 @@ def inventory_costs(marketplace_db, platform, as_of):
             return None
         if not (posted or shipped or dispatch_date):
             return None
+        # Stock review must not remove an older order's existing marketplace cost.
+        # A source dispatch date or an explicit review can move it into cutover.
         if not dispatch_date and ordered<cutover:
-            if item not in pending:return None
-            return {'source':'inventory_review','issue':'Dispatch is near the inventory cutover. Review it in Stock & Accounts.','total':None}
+            return None
         if not posted or posted[2] is None:
             return {'source':'inventory_missing','issue':'Inventory dispatch cost missing. Check the SKU mapping, stock sync, or component costs.','total':None}
         closed,units,total=posted
