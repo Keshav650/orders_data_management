@@ -339,10 +339,18 @@ function stockCostEditor(product){
 }
 let returnsStatus='';
 function returnsPage(){
- const status=r=>r.included_in_opening?'Included in opening stock':r.issue?'Needs review':r.outcome?'Stock updated':r.inspection?'Inspected · stock pending':'Awaiting inspection';
+ const status=r=>{
+  if(r.included_in_opening)return 'Included in opening stock';
+  if(r.issue)return 'Needs review';
+  if(r.outcome){
+   if(r.kind==='customer'&&!Object.values(r.outcome).some(c=>c.sellable))return 'No sellable stock credited';
+   return 'Stock updated';
+  }
+  return r.inspection?'Inspected · stock pending':'Awaiting inspection';
+ };
  const rows=(business.marketplace_returns||[]).filter(r=>matches(r.item_id,r.awb,r.sku,r.account)&&(!returnsStatus||status(r)===returnsStatus));
  $('#content').innerHTML=`<section class="panel"><div class="section-heading"><h2>Marketplace returns</h2><div class="toolbar"><button id="import-meesho-returns" class="primary">Import Meesho delivered returns</button><button id="sync-return-inspections">Sync marketplace inspections</button></div></div>
- <div class="toolbar"><label>Status<select id="returns-status">${options(['Awaiting inspection','Inspected · stock pending','Stock updated','Included in opening stock','Needs review'].map(name=>({id:name,name})),'name','All statuses',returnsStatus)}</select></label></div>
+ <div class="toolbar"><label>Status<select id="returns-status">${options(['Awaiting inspection','Inspected · stock pending','Stock updated','No sellable stock credited','Included in opening stock','Needs review'].map(name=>({id:name,name})),'name','All statuses',returnsStatus)}</select></label></div>
  ${searchBox('Search suborder, AWB, SKU or account')}${table(['Order / account','AWB / SKU','Delivered / inspection date','Units','Type','Status',''],rows.map((r,i)=>`<tr>
  <td>${esc(r.item_id)}<small>${esc(r.account)}</small></td><td>${esc(r.awb||'—')}<small>${esc(r.sku)}</small></td><td>${esc(r.delivered_on)}</td><td>${r.quantity}</td>
  <td>${esc({rto:'RTO',customer:'Customer return',amazon:'Amazon return',flipkart:'Flipkart return'}[r.kind])}</td><td>${status(r)}${r.marketplace==='flipkart'&&r.inspection&&!r.inspection.components?`<small>Flipkart inspection · ${r.inspection.sellable} sellable, ${r.inspection.damaged} damaged, ${r.inspection.missing} missing, ${r.inspection.wrong} wrong</small>`:''}${r.marketplace==='meesho'&&r.inspection?.state?`<small>Meesho outcome · ${esc(({damaged:'Damaged',sellable:'Sellable',lost:'Lost',awaiting:'Awaiting recovery'})[r.inspection.state]||r.inspection.state)}</small>`:''}${r.inspection?.components?`<small>Component inspection saved</small>`:''}${r.issue?`<small>${esc(r.issue)}</small>`:''}</td>
@@ -371,7 +379,7 @@ function returnsPage(){
 function meeshoReturnImport(){
  openEditor('Import Meesho delivered returns',`<label>Meesho account<select name="account_id" required>${options(data.accounts.filter(a=>a.marketplace==='meesho'))}</select></label>
  <label>Delivered Returns CSV<input name="report_file" type="file" accept=".csv" required></label>
- <p class="small-note">Matching RTOs are restocked on the delivery date. Customer returns go to Awaiting inspection.</p>`,async form=>{
+ <p class="small-note">Matched RTOs are restocked on the delivery date. Customer returns default to damaged. Only customer-return units marked sellable add stock.</p>`,async form=>{
   const file=form.elements.report_file.files[0];
   if(file.size>5*1024*1024)throw Error('Maximum report size is 5 MB');
   const bytes=new Uint8Array(await file.arrayBuffer());let binary='';
@@ -381,10 +389,18 @@ function meeshoReturnImport(){
 }
 function componentReturnEditor(row,listing=null){
  const conditions=['sellable','damaged','missing','wrong'];
+ const initialCount=(component,condition)=>{
+  const product=component.product_id;
+  const saved=row.outcome?.[product]?.[condition];
+  const units=row.inspection?.[condition]??0;
+  const defaultCondition={customer:'damaged',rto:'sellable'}[row.kind];
+  const fallback=row.inspection?units:condition===defaultCondition?row.quantity:0;
+  return saved??(listing?fallback*component.units:0);
+ };
  openEditor(listing?'Record pre-cutover return':'Inspect return components',`<p>${esc(row.account)} · ${esc(row.item_id)} · ${row.quantity} returned listing units</p>
- <p>Set the condition of every component from the original dispatch.</p>
+ <p>${row.kind==='customer'?'Only units marked sellable add stock. Set the condition of every component.':'Set the condition of every component from the original dispatch.'}</p>
  ${listing?`<p>Verify that this mapping matches what originally shipped and that the returned units were outside your opening count.</p><div class="fields"><label>Original dispatch date<input name="dispatch_on" type="date" value="${esc(row.inspection?.dispatched_on||'')}" required></label><label>Physical receipt date<input name="received_on" type="date" value="${row.kind==='rto'||row.kind==='customer'?esc(row.delivered_on):''}" min="${esc(stockSync.active_cutover)}" max="${esc(meta.today)}" required></label></div>`:''}
- ${row.components.map(c=>{const expected=c.units*row.quantity;return `<fieldset data-return-product="${c.product_id}"><legend>${esc(masterName(c.product_id))} · ${expected} expected</legend><div class="fields">${conditions.map(k=>`<label>${k[0].toUpperCase()+k.slice(1)}<input data-condition="${k}" type="number" min="0" max="${expected}" step="1" required value="${row.outcome?.[c.product_id]?.[k]??(listing?(row.inspection?.[k]??0)*c.units:0)}"></label>`).join('')}</div></fieldset>`;}).join('')}
+ ${row.components.map(c=>{const expected=c.units*row.quantity;return `<fieldset data-return-product="${c.product_id}"><legend>${esc(masterName(c.product_id))} · ${expected} expected</legend><div class="fields">${conditions.map(k=>`<label>${k[0].toUpperCase()+k.slice(1)}<input data-condition="${k}" type="number" min="0" max="${expected}" step="1" required value="${initialCount(c,k)}"></label>`).join('')}</div></fieldset>`;}).join('')}
  <label>Notes<input name="notes" value="${esc(row.notes||'')}"></label>`,async form=>{
   const components=[...form.querySelectorAll('[data-return-product]')].map(field=>({
    product_id:field.dataset.returnProduct,

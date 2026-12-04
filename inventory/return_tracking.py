@@ -63,7 +63,7 @@ def record_pre_cutover(db,value):
         db.execute("""INSERT INTO business_events(id,request_id,fingerprint,kind,scope,reference,occurred_on,payload)
             VALUES (?,?,?,?,?,?,?,?)""",(event,event,canonical(value),'pre_cutover_return',account,ref,received,
             canonical(dict(item_id=item,dispatch_on=dispatched,outcome=outcome,notes=str(value.get('notes',''))))))
-        for bucket in CONDITIONS[:2]:
+        for bucket in stock_buckets(row):
             lines=[dict(product_id=p,bucket=bucket,quantity=counts[bucket])
                    for p,counts in outcome.items() if counts[bucket]]
             if lines:
@@ -98,6 +98,10 @@ def dispatch(db, account, item):
         AND document_id IS NOT NULL""", (account, f'MARKET:{account}:{item}')).fetchone()
 
 
+def stock_buckets(row):
+    return ('sellable',) if row['kind']=='customer' else ('sellable','damaged')
+
+
 def save_outcome(db, row, order, quantities, when, notes='', source_update=None):
     components=json.loads(order['components'])
     expected={c['product_id']:c['units']*row['quantity'] for c in components}
@@ -107,19 +111,29 @@ def save_outcome(db, row, order, quantities, when, notes='', source_update=None)
         if sum(units.values())!=expected[product]:
             raise ValueError('Component counts must add up to the quantity on this return')
     previous=json.loads(row['outcome']) if row['outcome'] else {}
+    buckets=stock_buckets(row)
+    previous_buckets=buckets
+    if row['kind']=='customer' and previous:
+        last=db.execute("""SELECT json_extract(payload,'$.sellable_only') FROM business_events
+            WHERE kind='return_components' AND json_extract(payload,'$.return_id')=?
+            ORDER BY rowid DESC LIMIT 1""",(row['return_id'],)).fetchone()
+        if last and not last[0]:previous_buckets=CONDITIONS[:2]
     event=str(uuid.uuid4())
     ref=next_reference(db,'INSP',when)
     lines=[]
     for product, counts in quantities.items():
         for bucket in CONDITIONS[:2]:
-            delta=counts[bucket]-previous.get(str(product),{}).get(bucket,0)
+            current=counts[bucket] if bucket in buckets else 0
+            prior=previous.get(str(product),{}).get(bucket,0) if bucket in previous_buckets else 0
+            delta=current-prior
             if delta:lines.append(dict(product_id=product,bucket=bucket,quantity=delta))
-    payload=dict(return_id=row['return_id'],outcome=quantities,notes=notes,source_update=source_update)
+    payload=dict(return_id=row['return_id'],outcome=quantities,notes=notes,source_update=source_update,
+                 sellable_only=row['kind']=='customer')
     db.execute("""INSERT INTO business_events(id,request_id,fingerprint,kind,scope,reference,occurred_on,payload)
         VALUES(?,?,?,?,?,?,?,?)""",(event,event,event,'return_components',row['account_id'],ref,when,canonical(payload)))
     if lines:
         doc=post_stock(db,dict(kind='adjustment',request_id=event,occurred_on=when,
-                              items=lines,notes=f"Return {row['item_id']} · {ref}"),managed=True)['id']
+                              items=lines,notes=f"Return {row['item_id']} · {ref}"),managed=True,price_return=True)['id']
         db.execute('INSERT INTO business_stock VALUES (?,?)',(event,doc))
         totals={}
         for line in lines:
@@ -132,7 +146,7 @@ def save_outcome(db, row, order, quantities, when, notes='', source_update=None)
             if cost is not None:
                 full=expected[product]//row['quantity']*order['quantity']
                 value=int((Decimal(cost[0])*units/full).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
-                db.execute('INSERT INTO stock_costs VALUES (?,?,?)',(doc,product,value))
+                db.execute('INSERT OR IGNORE INTO stock_costs VALUES (?,?,?)',(doc,product,value))
     db.execute('UPDATE warehouse_returns SET inspected_on=COALESCE(inspected_on,?),notes=? WHERE id=?',
                (when,notes,row['return_id']))
     db.execute("""UPDATE marketplace_returns SET outcome=?,issue='',source_update=COALESCE(?,source_update)
@@ -162,9 +176,10 @@ def receive(db, account, item):
                    (rid,order['id'],row['delivered_on'],row['quantity'],'Marketplace return evidence'))
         db.execute("UPDATE marketplace_returns SET return_id=?,issue='' WHERE account_id=? AND item_id=?",(rid,account,item))
         row=dict(row)|{'return_id':rid}
-    if row['kind']=='rto' and not row['outcome']:
-        save_outcome(db,row,order,listing_outcome(order,{'sellable':row['quantity']}),row['delivered_on'],
-                     'Meesho delivered RTO report')
+    if row['kind'] in ('rto','customer') and not row['outcome']:
+        condition='sellable' if row['kind']=='rto' else 'damaged'
+        save_outcome(db,row,order,listing_outcome(order,{condition:row['quantity']}),row['delivered_on'],
+                     f'Meesho delivered returns report · default {condition}')
         row=db.execute('SELECT * FROM marketplace_returns WHERE account_id=? AND item_id=?',(account,item)).fetchone()
     return row,order
 
@@ -330,7 +345,7 @@ def sync_inspections(db,root,only=None):
     with db:
         db.execute('BEGIN IMMEDIATE')
         retry=db.execute("""SELECT account_id,item_id FROM marketplace_returns
-            WHERE kind IN ('rto','customer') AND return_id IS NULL""").fetchall()
+            WHERE kind IN ('rto','customer') AND (return_id IS NULL OR outcome IS NULL)""").fetchall()
         for aid,item in retry:
             capture_issue(db,aid,item,lambda:receive(db,aid,item))
     return dict(synced=inspected,errors=errors)

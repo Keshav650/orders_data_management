@@ -85,20 +85,24 @@ class MarketplaceReturnTests(unittest.TestCase):
                 return [(p['sellable'],p['damaged'],p['awaiting_inspection']) for p in snapshot(db)['products']]
             import_meesho(db,upload)
             import_meesho(db,upload)
-            self.assertEqual(counts(),[(9,0,1),(9,0,1)])
+            self.assertEqual(counts(),[(9,0,0),(9,0,0)])
+            customer=next(r for r in report(db,today()) if r['item_id']=='customer')
+            self.assertEqual([c['damaged'] for c in customer['outcome'].values()],[1,1])
             self.assertIn('No matching',next(r['issue'] for r in report(db,'2026-01-03') if r['item_id']=='unmatched'))
             close_as_opening(db,dict(account_id=account,item_id='unmatched'))
             import_meesho(db,upload)
             opening=next(r for r in report(db,today()) if r['item_id']=='unmatched')
             self.assertTrue(opening['included_in_opening'])
             self.assertFalse(opening['return_id'])
-            self.assertEqual(counts(),[(9,0,1),(9,0,1)])
+            self.assertEqual(counts(),[(9,0,0),(9,0,0)])
             corrected=dict(account_id=account,item_id='rto',components=[
                 dict(product_id=products[0],sellable=1),dict(product_id=products[1],damaged=1)])
             inspect(db,corrected);inspect(db,corrected)
-            self.assertEqual(counts(),[(9,0,1),(8,1,1)])
-            inspect(db,dict(account_id=account,item_id='customer',components=[
-                dict(product_id=products[0],sellable=1),dict(product_id=products[1],missing=1)]))
+            self.assertEqual(counts(),[(9,0,0),(8,1,0)])
+            customer_correction=dict(account_id=account,item_id='customer',components=[
+                dict(product_id=products[0],sellable=1),dict(product_id=products[1],damaged=1)])
+            inspect(db,customer_correction)
+            inspect(db,customer_correction)
             self.assertEqual(counts(),[(10,0,0),(8,1,0)])
             folder=Path(temp)/'meesho/data'
             folder.mkdir(parents=True)
@@ -114,3 +118,6 @@ class MarketplaceReturnTests(unittest.TestCase):
             self.assertEqual(sync_inspections(db,Path(temp))['synced'],1)
             self.assertEqual(sync_inspections(db,Path(temp))['synced'],0)
             self.assertEqual(counts(),[(9,1,0),(8,1,0)])
+            inspect(db,dict(account_id=account,item_id='customer',components=[
+                dict(product_id=product,damaged=1) for product in products]))
+            self.assertEqual(counts(),[(8,1,0),(8,1,0)])

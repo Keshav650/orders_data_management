@@ -127,7 +127,7 @@ def save_listing(db,value):
         for pid,units in checked.items():db.execute('INSERT INTO components VALUES (?,?,?)',(lid,pid,units))
     return lid
 
-def post_stock(db,value,managed=False):
+def post_stock(db,value,managed=False,price_return=False):
     """One append-only document; serialize writers and reject historical negatives."""
     request=text(value.get('request_id'))
     if not request or len(request)>100:raise ValueError('A request ID is required')
@@ -206,6 +206,20 @@ def post_stock(db,value,managed=False):
                 if balance<0:
                     sku=db.execute('SELECT sku FROM products WHERE id=?',(pid,)).fetchone()['sku']
                     raise ValueError(f'{sku}: insufficient {bucket} stock on {dated}; no lines were saved')
+        automatic_costs={}
+        if kind=='return' or price_return:
+            from business import valuation
+            from decimal import Decimal, ROUND_HALF_UP
+            net_quantities={}
+            for product,_,quantity in lines:
+                net_quantities[product]=net_quantities.get(product,0)+quantity
+            manual_products={int(item['product_id']) for item in items if str(item.get('unit_cost','')).strip()}
+            for product in valuation(db,when)['products']:
+                pid=product['id']
+                quantity=net_quantities.get(pid,0)
+                average=product['last_average_cost']
+                if quantity>0 and pid not in manual_products and average is not None:
+                    automatic_costs[pid]=int((Decimal(str(average))*quantity).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
         did=str(uuid.uuid4())
         db.execute('INSERT INTO documents(id,request_id,fingerprint,kind,scope,reference,occurred_on,notes,payload,reversal_of) VALUES (?,?,?,?,?,?,?,?,?,?)',(did,request,fingerprint,kind,scope,reference,when,notes,canonical(frozen),reversal))
         for pid,bucket,qty in lines:db.execute('INSERT INTO movements(document_id,product_id,bucket,quantity) VALUES (?,?,?,?)',(did,pid,bucket,qty))
@@ -218,6 +232,8 @@ def post_stock(db,value,managed=False):
                     pid=int(item['product_id']);costs[pid]=costs.get(pid,0)+money(item['unit_cost'],'Unit cost')*int(item['quantity'])
             for pid,cost in costs.items():
                 if all(str(i.get('unit_cost','')).strip() for i in additions if int(i['product_id'])==pid):db.execute('INSERT INTO stock_costs VALUES (?,?,?)',(did,pid,cost))
+            db.executemany('INSERT INTO stock_costs VALUES (?,?,?)',
+                           ((did,pid,cost) for pid,cost in automatic_costs.items()))
         if kind=='opening':
             for pid in {p for p,b,n in lines}:db.execute('INSERT INTO openings VALUES (?,?)',(pid,did))
         if not managed:db.commit()

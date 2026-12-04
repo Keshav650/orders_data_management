@@ -164,7 +164,8 @@ function movementEditor(productId=null){
    qty.oninput=updateCost;updateCost();
   });$('#editor').elements.notes.required=['damage','writeoff','adjustment'].includes(kind);
   $('#movement-help').textContent={opening:'Use a physical count before any other movement for that product. Opening stock is recorded once.',receipt:'Record goods physically received. For purchased goods, use Purchases → Receive goods to keep the bill and stock linked.',return:'Choose sellable unless the received goods are damaged. Record each physical return once.',damage:'Moves these quantities from sellable to damaged; total physical stock stays unchanged.',writeoff:'Removes quantities from the selected stock condition.',adjustment:'Enter how many units to add (+) or remove (−) from the selected condition. A damaged adjustment only changes damaged stock. To reclassify units already counted as sellable, choose Move sellable to damaged.'}[kind]||'';
-  if(['opening','receipt','return','adjustment'].includes(kind))$('#movement-help').textContent+=' Enter the cost per stock unit for stock you add. A blank cost will appear as missing in Inventory costs.';
+  if(kind==='return')$('#movement-help').textContent+=' Leave the cost blank to use the last known weighted-average cost. If no cost is available, Inventory costs will show it as missing.';
+  if(['opening','receipt','adjustment'].includes(kind))$('#movement-help').textContent+=' Enter the cost per stock unit for stock you add. A blank cost will appear as missing in Inventory costs.';
  };
  if(productId)$('#editor').elements.kind.value='receipt';
  const movementKind=$('#editor').elements.kind;

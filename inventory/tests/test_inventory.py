@@ -110,6 +110,17 @@ class StockTests(unittest.TestCase):
         self.post(kind='return',qty=1,reference='RI1')
         self.assertEqual(self.row()['sellable'],1)
         with self.assertRaises(ValueError):self.post(kind='return',qty=1,reference='RI1')
+    def test_return_uses_last_weighted_average_after_stock_is_depleted(self):
+        self.post(items=[dict(product_id=self.a,quantity=2,unit_cost='10')])
+        self.post(kind='receipt',when='2026-01-02',
+                  items=[dict(product_id=self.a,quantity=1,unit_cost='40')])
+        self.post(kind='writeoff',qty=3,when='2026-01-03')
+        returned=self.post(kind='return',qty=2,when='2026-01-04')
+        override=self.post(kind='return',when='2026-01-05',
+                           items=[dict(product_id=self.a,quantity=1,unit_cost='25')])
+        for doc,cost in ((returned,4000),(override,2500)):
+            saved=self.db.execute('SELECT total_cost FROM stock_costs WHERE document_id=?',(doc['id'],)).fetchone()
+            self.assertEqual(saved[0],cost)
     def test_backup_can_be_restored_and_stock_matches(self):
         self.post(qty=8);self.post(kind='damage',qty=2,when='2026-01-02')
         directory=Path(self.temp.name)/'backups';b=Backups(self.path,directory);status=b.create()

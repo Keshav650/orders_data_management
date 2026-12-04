@@ -534,7 +534,7 @@ def write(db,value):
                 db.execute('INSERT INTO business_stock VALUES (?,?)',(eid,result['id']));p['documents'].append(result['id'])
                 for item in items:
                     original=db.execute('SELECT total_cost FROM stock_costs WHERE document_id=? AND product_id=?',(order['document_id'],item['product_id'])).fetchone()
-                    if original:db.execute('INSERT INTO stock_costs VALUES (?,?,?)',(result['id'],item['product_id'],round(original['total_cost']*split[bucket]/order['quantity'])))
+                    if original:db.execute('INSERT OR IGNORE INTO stock_costs VALUES (?,?,?)',(result['id'],item['product_id'],round(original['total_cost']*split[bucket]/order['quantity'])))
         else:raise ValueError('Unknown business action')
         if isinstance(value.get('source'),dict):p['source']=value['source']
         db.execute('UPDATE business_events SET payload=? WHERE id=?',(canonical(p),eid))
@@ -591,6 +591,7 @@ def valuation(db,on):
     FROM additions a LEFT JOIN stock_costs c ON c.document_id=a.id AND c.product_id=a.product_id
     ORDER BY a.occurred_on,CASE WHEN a.quantity>0 THEN 0 ELSE 1 END,a.created_at,a.id''',(on,))
     missing_sources=defaultdict(list)
+    last_average_cost={}
     for r in rows:
         b=balances[r['product_id']];n=r['quantity']
         if n>0:
@@ -608,10 +609,13 @@ def valuation(db,on):
             fraction=Decimal(-n)/b['quantity'];removed=b['cost']*fraction
             b['cost']-=removed;b['unknown']*=1-fraction;b['outflow_cost']+=removed
         b['quantity']+=n
+        if b['quantity']>0 and b['unknown']==0:
+            last_average_cost[r['product_id']]=float(b['cost']/b['quantity'])
         if b['quantity']==0:missing_sources.pop(r['product_id'],None)
     products=[]
     for p in db.execute('SELECT id,sku,name FROM products ORDER BY sku'):
         b=balances[p['id']];complete=b['unknown']==0
         products.append(dict(p)|dict(quantity=b['quantity'],complete=complete,unknown_units=float(b['unknown']),value=int(b['cost'].quantize(Decimal('1'),rounding=ROUND_HALF_UP)) if complete else None,known_value=int(b['cost'].quantize(Decimal('1'),rounding=ROUND_HALF_UP)),average_cost=float(b['cost']/b['quantity']) if complete and b['quantity'] else None))
+        products[-1]['last_average_cost']=last_average_cost.get(p['id'])
         if not complete:products[-1]['missing_cost_sources']=missing_sources[p['id']]
     return dict(products=products,complete=all(p['complete'] for p in products),known_value=sum(p['known_value'] for p in products))

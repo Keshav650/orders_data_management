@@ -313,7 +313,12 @@ class BusinessTests(unittest.TestCase):
         self.receive(self.bill(quantity=10,rate='200'),10)
         v=valuation(self.db,'2026-01-01');self.assertTrue(v['complete']);self.assertEqual(v['products'][0]['average_cost'],15000)
         post_stock(self.db,dict(kind='return',request_id='r',reference='r',occurred_on='2026-01-02',items=[dict(product_id=self.pid,quantity=1)]))
-        self.assertFalse(valuation(self.db,'2026-01-02')['complete'])
+        after_return=valuation(self.db,'2026-01-02')
+        self.assertTrue(after_return['complete'])
+        self.assertEqual(after_return['products'][0]['average_cost'],15000)
+        post_stock(self.db,dict(kind='receipt',request_id='uncosted',occurred_on='2026-01-03',
+                               items=[dict(product_id=self.pid,quantity=1)]))
+        self.assertFalse(valuation(self.db,'2026-01-03')['complete'])
     def test_attachments_csv_mapping_and_decimal_validation(self):
         blob=b'sku,quantity,rate\nA,10,100.50\nUNKNOWN,2,3\n'
         attachment=dict(filename='bill.csv',attachment=base64.b64encode(blob).decode())
