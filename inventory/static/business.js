@@ -348,12 +348,12 @@ function returnsPage(){
   }
   return r.inspection?'Inspected · stock pending':'Awaiting inspection';
  };
- const rows=(business.marketplace_returns||[]).filter(r=>matches(r.item_id,r.awb,r.sku,r.account)&&(!returnsStatus||status(r)===returnsStatus));
+ const rows=(business.marketplace_returns||[]).filter(r=>matches(r.order_id,r.item_id,r.awb,r.sku,r.account)&&(!returnsStatus||status(r)===returnsStatus));
  $('#content').innerHTML=`<section class="panel"><div class="section-heading"><h2>Marketplace returns</h2><div class="toolbar"><button id="import-meesho-returns" class="primary">Import Meesho delivered returns</button><button id="sync-return-inspections">Sync marketplace inspections</button></div></div>
  <div class="toolbar"><label>Status<select id="returns-status">${options(['Awaiting inspection','Inspected · stock pending','Stock updated','No sellable stock credited','Included in opening stock','Needs review'].map(name=>({id:name,name})),'name','All statuses',returnsStatus)}</select></label></div>
- ${searchBox('Search suborder, AWB, SKU or account')}${table(['Order / account','AWB / SKU','Delivered / inspection date','Units','Type','Status',''],rows.map((r,i)=>`<tr>
- <td>${esc(r.item_id)}<small>${esc(r.account)}</small></td><td>${esc(r.awb||'—')}<small>${esc(r.sku)}</small></td><td>${esc(r.delivered_on)}</td><td>${r.quantity}</td>
- <td>${esc({rto:'RTO',customer:'Customer return',amazon:'Amazon return',flipkart:'Flipkart return'}[r.kind])}</td><td>${status(r)}${r.marketplace==='flipkart'&&r.inspection&&!r.inspection.components?`<small>Flipkart inspection · ${r.inspection.sellable} sellable, ${r.inspection.damaged} damaged, ${r.inspection.missing} missing, ${r.inspection.wrong} wrong</small>`:''}${r.marketplace==='meesho'&&r.inspection?.state?`<small>Meesho outcome · ${esc(({damaged:'Damaged',sellable:'Sellable',lost:'Lost',awaiting:'Awaiting recovery'})[r.inspection.state]||r.inspection.state)}</small>`:''}${r.inspection?.components?`<small>Component inspection saved</small>`:''}${r.issue?`<small>${esc(r.issue)}</small>`:''}</td>
+ ${searchBox('Search order ID, item ID, AWB, SKU or account')}${table(['Order / account','AWB / SKU','Delivered / inspection date','Units','Type','Status',''],rows.map((r,i)=>`<tr>
+ <td>${r.order_id?`${esc(r.order_id)}<small>Item ID ${esc(r.item_id)}</small>`:esc(r.item_id)}<small>${esc(r.account)}</small></td><td>${esc(r.awb||'—')}<small>${esc(r.sku)}</small></td><td>${esc(r.delivered_on)}</td><td>${r.quantity}</td>
+ <td>${esc({rto:'RTO',customer:'Customer return',amazon:'Amazon return',flipkart:'Flipkart return'}[r.kind])}</td><td>${status(r)}${r.marketplace==='flipkart'&&r.inspection&&!r.inspection.components?`<small>Flipkart inspection · ${r.inspection.sellable} sellable, ${r.inspection.damaged} damaged, ${r.inspection.missing} missing, ${r.inspection.wrong} wrong</small>`:''}${['meesho','amazon'].includes(r.marketplace)&&r.inspection?.state?`<small>${r.marketplace==='amazon'?'Amazon':'Meesho'} outcome · ${esc(({damaged:'Damaged',sellable:'Sellable',lost:'Lost',awaiting:'Awaiting recovery'})[r.inspection.state]||r.inspection.state)}</small>`:''}${r.inspection?.components?`<small>Component inspection saved</small>`:''}${r.issue?`<small>${esc(r.issue)}</small>`:''}</td>
  <td>${r.return_id&&r.marketplace==='meesho'?`<button data-component-return="${i}">${r.outcome?'Review / correct':'Inspect'}</button>`:!r.included_in_opening&&r.issue==='No matching warehouse dispatch'?`<button data-return-opening="${i}">Included in opening stock</button> ${stockSync.active_cutover?`<button data-return-pre-cutover="${i}">Record pre-cutover return</button>`:''}`:''}</td></tr>`).join(''))}</section>${returnsPanel()}`;
  $('#returns-status').onchange=e=>{returnsStatus=e.target.value;render();};
  $('#import-meesho-returns').onclick=meeshoReturnImport;
@@ -389,17 +389,19 @@ function meeshoReturnImport(){
 }
 function componentReturnEditor(row,listing=null){
  const conditions=['sellable','damaged','missing','wrong'];
+ const amazonPreCutover=listing&&row.marketplace==='amazon';
+ const inspectedCondition={sellable:'sellable',damaged:'damaged',lost:'missing'}[row.inspection?.state];
  const initialCount=(component,condition)=>{
   const product=component.product_id;
-  const saved=row.outcome?.[product]?.[condition];
-  const units=row.inspection?.[condition]??0;
+  const saved=row.outcome?.[product]?.[condition]??row.inspection?.components?.[product]?.[condition];
+  const units=row.inspection?.[condition]??(inspectedCondition===condition?row.quantity:0);
   const defaultCondition={customer:'damaged',rto:'sellable'}[row.kind];
   const fallback=row.inspection?units:condition===defaultCondition?row.quantity:0;
   return saved??(listing?fallback*component.units:0);
  };
  openEditor(listing?'Record pre-cutover return':'Inspect return components',`<p>${esc(row.account)} · ${esc(row.item_id)} · ${row.quantity} returned listing units</p>
  <p>${row.kind==='customer'?'Only units marked sellable add stock. Set the condition of every component.':'Set the condition of every component from the original dispatch.'}</p>
- ${listing?`<p>Verify that this mapping matches what originally shipped and that the returned units were outside your opening count.</p><div class="fields"><label>Original dispatch date<input name="dispatch_on" type="date" value="${esc(row.inspection?.dispatched_on||'')}" required></label><label>Physical receipt date<input name="received_on" type="date" value="${row.kind==='rto'||row.kind==='customer'?esc(row.delivered_on):''}" min="${esc(stockSync.active_cutover)}" max="${esc(meta.today)}" required></label></div>`:''}
+ ${listing?`<p>Verify that this mapping matches what originally shipped and that the returned units were outside your opening count.</p><div class="fields"><label>Original dispatch date<input name="dispatch_on" type="date" value="${esc(row.inspection?.dispatched_on||'')}" ${amazonPreCutover?'':'required'}></label><label>Physical receipt date<input name="received_on" type="date" value="${row.kind==='rto'||row.kind==='customer'?esc(row.delivered_on):''}" min="${esc(stockSync.active_cutover)}" max="${esc(meta.today)}" required></label></div>${amazonPreCutover?`<label><input name="confirmed_before_cutover" type="checkbox"> I confirm this shipment left before the ${esc(stockSync.active_cutover)} cutover. I do not have the exact dispatch date.</label>`:''}`:''}
  ${row.components.map(c=>{const expected=c.units*row.quantity;return `<fieldset data-return-product="${c.product_id}"><legend>${esc(masterName(c.product_id))} · ${expected} expected</legend><div class="fields">${conditions.map(k=>`<label>${k[0].toUpperCase()+k.slice(1)}<input data-condition="${k}" type="number" min="0" max="${expected}" step="1" required value="${initialCount(c,k)}"></label>`).join('')}</div></fieldset>`;}).join('')}
  <label>Notes<input name="notes" value="${esc(row.notes||'')}"></label>`,async form=>{
   const components=[...form.querySelectorAll('[data-return-product]')].map(field=>({
@@ -407,7 +409,7 @@ function componentReturnEditor(row,listing=null){
    ...Object.fromEntries([...field.querySelectorAll('[data-condition]')].map(input=>[input.dataset.condition,input.value]))
   }));
   const fields={account_id:row.account_id,item_id:row.item_id,components,notes:form.elements.notes.value};
-  if(listing)await save('/api/returns/pre-cutover',{...fields,listing_id:listing.id,dispatch_on:form.elements.dispatch_on.value,received_on:form.elements.received_on.value});
+  if(listing)await save('/api/returns/pre-cutover',{...fields,listing_id:listing.id,dispatch_on:form.elements.dispatch_on.value,received_on:form.elements.received_on.value,...(form.elements.confirmed_before_cutover?.checked?{confirmed_before_cutover:true}:{})});
   else await save('/api/returns/inspect',fields);
  });
 }

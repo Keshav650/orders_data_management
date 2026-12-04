@@ -27,6 +27,27 @@ class AmazonReconciliationTests(unittest.TestCase):
         self.db.close()
         self.temp_dir.cleanup()
 
+    def test_keyword_panels_filter_report_dates_before_ranking(self):
+        self.db.executemany("""INSERT INTO ads_search_term
+            (fingerprint,campaign_id,search_term,date_range,start_date,end_date,cost,sales,roas,raw)
+            VALUES (?,'campaign',?,'',?,?,?,?,?,'{}')""", [
+                ('in-waste','brush','2026-11-01','2026-11-07',100,0,0),
+                ('in-winner','comb','2026-11-07','2026-11-10',200,800,4),
+                ('later-brush','brush','2026-11-11','2026-11-17',500,1000,2),
+                ('overlap','overlap','2026-11-08','2026-11-14',900,0,0),
+                ('comb-subperiod','comb','2026-11-08','2026-11-08',100,400,4),
+                ('comb-earlier','comb','2026-11-01','2026-11-06',200,0,0),
+            ])
+        first = report(self.db,start='2026-11-01',end='2026-11-10',as_of='2026-11-30',mode='custom')
+        self.assertEqual([r['search_term'] for r in first['wasted_search_terms']],['brush'])
+        self.assertEqual([r['search_term'] for r in first['top_search_terms']],['comb'])
+        self.assertEqual(first['top_search_terms'][0]['cost'],400)
+        self.assertEqual(first['top_search_terms'][0]['sales'],800)
+        self.assertEqual(first['top_search_terms'][0]['roas'],2)
+        second = report(self.db,start='2026-11-11',end='2026-11-17',as_of='2026-11-30',mode='custom')
+        self.assertEqual(second['wasted_search_terms'],[])
+        self.assertEqual([r['search_term'] for r in second['top_search_terms']],['brush'])
+
     def test_inventory_cutover_uses_dispatch_total_and_marketplace_packaging(self):
         self.db.execute("""INSERT INTO orders(order_item_id,amazon_order_id,purchase_date,order_status,sku,quantity,item_price,raw)
                         VALUES ('item_1','order_1','2026-09-15','Shipped','BS-TEST',2,40000,'{}')""")
@@ -157,8 +178,10 @@ class AmazonReconciliationTests(unittest.TestCase):
         top_sku = rep['sku_performance'][0]
         self.assertIn('profit_after_ads', top_sku)
 
-        # Check wasted ad spend was identified
-        self.assertGreater(len(rep['wasted_search_terms']), 0)
+        # The imported search-term sample is from October.
+        self.assertEqual(rep['wasted_search_terms'], [])
+        october = report(self.db, start='2026-10-01', end='2026-10-31', as_of='2026-10-31', mode='custom')
+        self.assertGreater(len(october['wasted_search_terms']), 0)
 
         # Check order detail lookup
         sample_order = rep['orders'][0]

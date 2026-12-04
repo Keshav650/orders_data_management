@@ -11,6 +11,7 @@ let data, currentPage = 'dashboard', productRows = [], previews = [], tablePage 
 let search = '', statusFilter = '', paymentFilter = '', orderFilter = '', productSearch = '', productCompleteness = '', productStatus = 'active';
 const returnFilters={inspection:'Needs inspection',inspected:'Inspected',delivered:'Received / Delivered',waiting:'Receipt unconfirmed'};
 let returnDeliveryFilter = 'inspection', returnSearch = '';
+let reconciliationIssue = '';
 let selectedSkus = [], draftSkus = new Set(), lastImportSummary = '';
 
 const pageNames = {
@@ -484,23 +485,36 @@ function renderProductTable() {
 }
 
 function renderReconciliation() {
-  const issuesGrouped = Object.entries(data.issues.reduce((a, r) => (a[r.issue] = (a[r.issue] || 0) + 1, a), {}));
+  const issuesGrouped = new Map();
+  for (const row of data.issues) {
+    if (!issuesGrouped.has(row.issue)) issuesGrouped.set(row.issue, new Map());
+    issuesGrouped.get(row.issue).set(row.order_id, row);
+  }
+  const affectedOrders = reconciliationIssue ? [...(issuesGrouped.get(reconciliationIssue)?.values() || [])] : [];
+  const issueTable = reconciliationIssue ? `<div class="toolbar">
+    <strong>${escapeHTML(reconciliationIssue)} · ${number(affectedOrders.length)} orders</strong>
+    <button class="secondary-btn" id="clear-reconciliation-issue">Clear issue filter</button></div>
+    <div class="table-wrap"><table><thead><tr><th>Amazon Order ID</th><th>SKU</th></tr></thead>
+    <tbody>${affectedOrders.map(row => `<tr><td><button class="id-button" data-order="${escapeHTML(row.order_id)}">${escapeHTML(row.order_id)}</button></td><td>${escapeHTML(row.sku)}</td></tr>`).join('') ||
+    '<tr><td colspan="2" class="empty">No orders match this issue in the selected period.</td></tr>'}</tbody></table></div>` : '';
 
   const wastedTable = `<div class="table-wrap"><table>` +
     `<thead><tr><th>Search Term</th><th>Campaign</th><th class="num">Clicks</th><th class="num">Cost</th><th class="num">Sales</th></tr></thead>` +
-    `<tbody>${data.wasted_search_terms.map(w => `<tr><td><strong>${escapeHTML(w.search_term)}</strong></td><td>${escapeHTML(w.campaign_name)}</td><td class="num">${number(w.clicks)}</td><td class="num negative">${inr(w.cost)}</td><td class="num">₹0.00</td></tr>`).join('') || '<tr><td colspan="5">No wasted ad spend detected.</td></tr>'}` +
+    `<tbody>${data.wasted_search_terms.map(w => `<tr><td><strong>${escapeHTML(w.search_term)}</strong></td><td>${escapeHTML(w.campaign_name)}</td><td class="num">${number(w.clicks)}</td><td class="num negative">${inr(w.cost)}</td><td class="num">₹0.00</td></tr>`).join('') || '<tr><td colspan="5">No zero-sales terms found in eligible reports.</td></tr>'}` +
     `</tbody></table></div>`;
 
   const topKwTable = `<div class="table-wrap"><table>` +
     `<thead><tr><th>Search Term</th><th>Campaign</th><th class="num">Cost</th><th class="num">Sales</th><th class="num">ROAS</th></tr></thead>` +
-    `<tbody>${data.top_search_terms.map(w => `<tr><td><strong>${escapeHTML(w.search_term)}</strong></td><td>${escapeHTML(w.campaign_name)}</td><td class="num">${inr(w.cost)}</td><td class="num positive">${inr(w.sales)}</td><td class="num"><strong>${Number(w.roas).toFixed(2)}x</strong></td></tr>`).join('') || '<tr><td colspan="5">No keyword data imported yet.</td></tr>'}` +
+    `<tbody>${data.top_search_terms.map(w => `<tr><td><strong>${escapeHTML(w.search_term)}</strong></td><td>${escapeHTML(w.campaign_name)}</td><td class="num">${inr(w.cost)}</td><td class="num positive">${inr(w.sales)}</td><td class="num"><strong>${Number(w.roas).toFixed(2)}x</strong></td></tr>`).join('') || '<tr><td colspan="5">No terms with sales found in eligible reports.</td></tr>'}` +
     `</tbody></table></div>`;
 
   $('#content').innerHTML = context() +
     panel('Reconciliation items to review', 'Differences and missing costs in the selected period.',
-      issuesGrouped.map(([k, v]) => `<div class="cost-row"><span>${escapeHTML(k)}</span><b>${number(v)}</b></div>`).join('') || '<p>No reconciliation issues found in this period.</p>'
+      ([...issuesGrouped].map(([issue, orders]) => `<div class="cost-row"><button type="button" data-reconciliation-issue="${escapeHTML(issue)}" aria-pressed="${reconciliationIssue === issue}">${escapeHTML(issue)}</button><b>${number(orders.size)}</b></div>`).join('') ||
+        '<p>No reconciliation issues found in this period.</p>') + issueTable
     ) +
-    `<div class="two-col">${panel('Wasted Ad Spend (0 Sales)', 'Search terms with spend but 0 purchases. Add these as negative keywords.', wastedTable)}${panel('Top Winning Keywords', 'Search terms with highest return on ad spend (ROAS).', topKwTable)}</div>` +
+    `<p class="details">Keyword totals combine non-overlapping report periods within the selected dates. When reports overlap, the wider period takes priority.</p>` +
+    `<div class="two-col">${panel('Wasted Ad Spend (0 Sales)', 'Search terms with spend and zero attributed sales.', wastedTable)}${panel('Top Winning Keywords', 'Search terms with highest return on ad spend (ROAS).', topKwTable)}</div>` +
     panel('Account fees & service charges', 'Non-order subscription and FBA fees.',
       (data.service_fees && data.service_fees.length ?
         data.service_fees.map(f => `<div class="cost-row"><span>${escapeHTML(f.description)} · ${fmtDate(f.post_date)}</span><b class="negative">${inr(f.total)}</b></div>`).join('') :
@@ -700,6 +714,11 @@ document.addEventListener('click', e => run(async () => {
   }
   if (b.id === 'refresh-report') await refresh();
   if (b.id === 'clear-sku') { selectedSkus = []; draftSkus.clear(); await refresh(); }
+  if (b.dataset.reconciliationIssue || b.id === 'clear-reconciliation-issue') {
+    const issue = b.dataset.reconciliationIssue || '';
+    reconciliationIssue = reconciliationIssue === issue ? '' : issue;
+    renderReconciliation();
+  }
   if (b.dataset.order) await openOrder(b.dataset.order);
   if (b.id === 'close-dialog') $('#detail-dialog').close();
   if (b.dataset.orderPage) { tablePage += Number(b.dataset.orderPage); renderOrderTable(); }
@@ -859,7 +878,7 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => run(async () => {
   if (e.target.id === 'mode') { $('#end').disabled = e.target.value === 'mature'; $('#start').value = ''; await refresh(); }
   if (e.target.id === 'as-of') { $('#start').value = ''; await refresh(); }
-  if (e.target.id === 'end' && e.target.value) {
+  if (e.target.id === 'end' && e.target.value && !$('#start').value) {
     const from = new Date(e.target.value + 'T12:00:00');
     from.setDate(from.getDate() - 29);
     $('#start').value = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, '0')}-${String(from.getDate()).padStart(2, '0')}`;

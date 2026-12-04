@@ -66,7 +66,7 @@ def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
                         sync_accounts(db,ROOT.parent)
                         self.send(snapshot(db,q.get('as_of')))
                     elif path=='/api/business':
-                        result=business.report(db,q.get('as_of'));result['valuation']=business.valuation(db,result['as_of']);result['marketplace_returns']=return_tracking.report(db,result['as_of']);self.send(result)
+                        result=business.report(db,q.get('as_of'));result['valuation']=business.valuation(db,result['as_of']);result['marketplace_returns']=return_tracking.report(db,result['as_of'],ROOT.parent);self.send(result)
                     elif path=='/api/marketplace/preview':self.send(marketplace_stock.preview(db,ROOT.parent,q.get('since')))
                     elif path=='/api/stock-sync':self.send(marketplace_stock.automation_status(db))
                     elif path=='/api/stock-sync/cutover':self.send(marketplace_stock.cutover_queue(db,ROOT.parent))

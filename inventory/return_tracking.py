@@ -28,7 +28,7 @@ def pre_cutover_receipt(db,account,item):
 
 def record_pre_cutover(db,value):
     account,item=value.get('account_id'),value.get('item_id')
-    dispatched=dated(value.get('dispatch_on'));received=dated(value.get('received_on'))
+    received=dated(value.get('received_on'))
     with db:
         db.execute('BEGIN IMMEDIATE')
         existing=pre_cutover_receipt(db,account,item)
@@ -37,7 +37,13 @@ def record_pre_cutover(db,value):
             if saved['fingerprint']!=canonical(value):raise ValueError('This pre-cutover return is already posted')
             return dict(reference=saved['reference'])
         setting=db.execute('SELECT cutover_on FROM marketplace_cutover WHERE id=1').fetchone()
-        if not setting or not dispatched<setting[0]<=received:
+        amazon=db.execute("SELECT 1 FROM accounts WHERE id=? AND marketplace='amazon'",(account,)).fetchone()
+        confirmed_before_cutover=amazon and value.get('confirmed_before_cutover') is True
+        dispatch_date=value.get('dispatch_on')
+        if not dispatch_date and not confirmed_before_cutover:
+            raise ValueError('Enter the original dispatch date or confirm an Amazon shipment left before cutover')
+        dispatched=dated(dispatch_date) if dispatch_date else None
+        if not setting or received<setting[0] or (dispatched is not None and dispatched>=setting[0]):
             raise ValueError('Dispatch must be before cutover and receipt on or after cutover')
         row=db.execute('SELECT * FROM marketplace_returns WHERE account_id=? AND item_id=?',(account,item)).fetchone()
         if not row or row['return_id'] or row['outcome'] or row['issue']!='No matching warehouse dispatch' or included_in_opening(db,account,item):
@@ -70,7 +76,7 @@ def record_pre_cutover(db,value):
                 result=post_stock(db,dict(kind='return',request_id=event+':'+bucket,occurred_on=received,
                                           notes=f'Return {item} · {ref}',items=lines),managed=True)
                 db.execute('INSERT INTO business_stock VALUES (?,?)',(event,result['id']))
-        db.execute('INSERT INTO marketplace_return_pre_cutover VALUES (?,?,?,?,?)',(account,item,dispatched,received,event))
+        db.execute('INSERT INTO marketplace_return_pre_cutover VALUES (?,?,?,?,?)',(account,item,dispatched or '',received,event))
         db.execute("""INSERT OR IGNORE INTO marketplace_cutover_reviews
             (account_id,item_id,cutover_on,decision,dispatch_on) VALUES (?,?,?,'opening',?)""",
                    (account,item,setting[0],dispatched))
@@ -248,7 +254,7 @@ def inspect(db,value):
     return dict(reference=ref)
 
 
-def report(db,on):
+def report(db,on,root=None):
     rows=[]
     for source in db.execute("""SELECT m.*,a.name account,a.marketplace,w.reservation_id,w.notes,w.inspected_on,e.payload inspection,
         o.recorded_on included_in_opening,p.received_on pre_cutover_received_on
@@ -264,6 +270,32 @@ def report(db,on):
         row['outcome']=json.loads(row['outcome']) if row['outcome'] else None
         row['inspection']=json.loads(row['inspection']) if row['inspection'] else None
         rows.append(row)
+    amazon_rows={}
+    for row in rows:
+        if row['marketplace']=='amazon':
+            amazon_rows.setdefault(row['account_id'],{})[row['item_id']]=row
+    if root is not None and amazon_rows:
+        try:
+            accounts=read_accounts(root,'amazon')
+        except (OSError,sqlite3.Error):
+            accounts=[]
+        for account in accounts:
+            items=amazon_rows.get(account['id'])
+            if not items or not account['path'].is_file():
+                continue
+            try:
+                with closing(sqlite3.connect(account['path'].resolve().as_uri()+'?mode=ro',uri=True)) as source:
+                    item_ids=list(items)
+                    for start in range(0,len(item_ids),500):
+                        batch=item_ids[start:start+500]
+                        placeholders=','.join('?' for _ in batch)
+                        for item,order in source.execute(
+                            f'SELECT order_item_id,amazon_order_id FROM orders WHERE order_item_id IN ({placeholders})',
+                            batch,
+                        ):
+                            items[item]['order_id']=order
+            except (OSError,sqlite3.Error):
+                continue
     return rows
 
 

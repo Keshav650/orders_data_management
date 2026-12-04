@@ -600,11 +600,6 @@ def commit_file(db, parsed):
             )
 
         elif table == 'ads_search_term':
-            # Remove narrower date-range records for the same search term if this report supersedes them
-            db.execute(
-                'DELETE FROM ads_search_term WHERE campaign_id=? AND search_term=? AND start_date >= ? AND end_date <= ? AND fingerprint != ?',
-                (record['campaign_id'], record['search_term'], record['start_date'], record['end_date'], fp)
-            )
             data = dict(record, fingerprint=fp, import_id=import_id, raw=raw)
             keys = list(data.keys())
             placeholders = ','.join('?' for _ in keys)

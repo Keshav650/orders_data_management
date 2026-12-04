@@ -96,6 +96,35 @@ def save_recovery(db, values):
     )
 
 
+def search_term_totals(db, start, end):
+    covered = defaultdict(list)
+    totals = {}
+    rows = db.execute("""
+        SELECT campaign_id, campaign_name, ad_group_id, search_term, start_date, end_date,
+               clicks, cost, sales
+        FROM ads_search_term
+        WHERE start_date >= ? AND end_date <= ?
+        ORDER BY julianday(end_date) - julianday(start_date) DESC,
+                 import_id DESC, end_date DESC, fingerprint
+    """, (start, end))
+    for row in rows:
+        term = row['search_term']
+        campaign = (row['campaign_id'] or row['campaign_name'], term.casefold())
+        group = (*campaign, row['ad_group_id'])
+        first, last = row['start_date'], row['end_date']
+        if any(first <= through and last >= since for since, through in covered[group]):
+            continue
+        covered[group].append((first, last))
+        total = totals.setdefault(campaign, dict(
+            search_term=term, campaign_name=row['campaign_name'], clicks=0, cost=0, sales=0,
+        ))
+        for field in ('clicks', 'cost', 'sales'):
+            total[field] += row[field]
+    for total in totals.values():
+        total['roas'] = total['sales'] / total['cost'] if total['cost'] else 0
+    return totals.values()
+
+
 def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=None):
     selected_skus = set(sku_key(s) for s in (skus or ([sku] if sku else [])) if s)
     settings = get_settings(db)
@@ -744,33 +773,15 @@ def report(db, start=None, end=None, as_of=None, mode='mature', sku=None, skus=N
         'rto_rate': round(100 * totals['RTO'] / totals['orders'], 2) if totals['orders'] else 0.0,
     }
 
-    # Search terms wasted spend & winners
-    wasted_search_terms = [
-        dict(r) for r in db.execute('''
-            WITH latest_st AS (
-                SELECT search_term, campaign_name, clicks, cost, sales, roas,
-                       ROW_NUMBER() OVER (PARTITION BY search_term, campaign_id ORDER BY import_id DESC, end_date DESC) as rn
-                FROM ads_search_term
-            )
-            SELECT search_term, campaign_name, clicks, cost, sales
-            FROM latest_st
-            WHERE rn = 1 AND cost > 0 AND sales = 0
-            ORDER BY cost DESC LIMIT 50
-        ''')
-    ]
-    top_search_terms = [
-        dict(r) for r in db.execute('''
-            WITH latest_st AS (
-                SELECT search_term, campaign_name, clicks, cost, sales, roas,
-                       ROW_NUMBER() OVER (PARTITION BY search_term, campaign_id ORDER BY import_id DESC, end_date DESC) as rn
-                FROM ads_search_term
-            )
-            SELECT search_term, campaign_name, clicks, cost, sales, roas
-            FROM latest_st
-            WHERE rn = 1 AND sales > 0
-            ORDER BY roas DESC LIMIT 50
-        ''')
-    ]
+    keyword_rows = search_term_totals(db, start, end)
+    wasted_search_terms = sorted(
+        (r for r in keyword_rows if r['cost'] > 0 and r['sales'] == 0),
+        key=lambda r: -r['cost'],
+    )[:50]
+    top_search_terms = sorted(
+        (r for r in keyword_rows if r['sales'] > 0),
+        key=lambda r: -r['roas'],
+    )[:50]
 
     # SKU performance table
     sku_performance = []

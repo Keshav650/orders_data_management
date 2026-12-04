@@ -40,6 +40,7 @@ class MarketplaceReturnTests(unittest.TestCase):
                              str(products[1]):dict(sellable=0,damaged=0,missing=1,wrong=0)}))
                 self.assertEqual(sync_inspections(db,root)['synced'],1)
                 self.assertEqual(sync_inspections(db,root)['synced'],0)
+                self.assertEqual(report(db,today(),root)[0]['order_id'],'order')
                 with patch('marketplace_costs.database',side_effect=paths.__getitem__),patch(
                     'marketplace_costs.read_accounts',return_value=[dict(id=account,path=path)]):
                     outcome=inventory_costs(source,'amazon',today())('item','2026-01-02','RETURN')
@@ -63,6 +64,25 @@ class MarketplaceReturnTests(unittest.TestCase):
             self.assertEqual(row['pre_cutover_received_on'],'2026-01-04')
             self.assertFalse(row['issue'])
             self.assertEqual(db.execute('SELECT COUNT(*) FROM reservations').fetchone()[0],0)
+
+    def test_amazon_pre_cutover_return_requires_confirmation_when_dispatch_date_is_unknown(self):
+        with tempfile.TemporaryDirectory() as temp, closing(connect(Path(temp)/'stock.sqlite3')) as db:
+            product=save_product(db,dict(sku='A',name='A',unit='piece'))
+            listing=save_listing(db,dict(account_id='amazon-main',seller_sku='A',
+                                         components=[dict(product_id=product,units=1)]))
+            with db:
+                db.execute("INSERT INTO marketplace_cutover VALUES (1,'2026-01-02')")
+                db.execute("""INSERT INTO marketplace_returns(account_id,item_id,kind,delivered_on,quantity,sku,issue)
+                           VALUES ('amazon-main','item','amazon','2026-01-04',1,'A','No matching warehouse dispatch')""")
+            entry=dict(account_id='amazon-main',item_id='item',listing_id=listing,received_on='2026-01-04',
+                       components=[dict(product_id=product,damaged=1)])
+            with self.assertRaisesRegex(ValueError,'original dispatch date'):
+                record_pre_cutover(db,entry)
+            entry['confirmed_before_cutover']=True
+            first=record_pre_cutover(db,entry)
+            self.assertEqual(record_pre_cutover(db,entry),first)
+            self.assertEqual(snapshot(db)['products'][0]['damaged'],1)
+            self.assertIsNone(db.execute('SELECT dispatch_on FROM marketplace_cutover_reviews').fetchone()[0])
 
     def test_delivered_csv_and_bundle_corrections_are_idempotent(self):
         with tempfile.TemporaryDirectory() as temp, closing(connect(Path(temp)/'stock.sqlite3')) as db:
