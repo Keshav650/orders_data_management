@@ -534,7 +534,7 @@ async function renderImports() {
   const scanSection = scans.length ?
     `<div class="scan-box">` +
     `<div><strong>⚡ Found ${number(scans.length)} Amazon report file(s) in your input folder (amazon/input/)!</strong><p class="details">Click to auto-import them directly without manual file choosing.</p></div>` +
-    `<div><button class="primary" id="auto-import-all">Auto-Import Files from input/</button></div>` +
+    `<div><button class="primary" id="auto-import-all">Preview Files from input/</button></div>` +
     `</div>` : '';
 
   $('#content').innerHTML = lastImportSummary + scanSection +
@@ -569,6 +569,8 @@ function renderPreviews() {
   $('#previews').innerHTML = previews.map(p =>
     `<div class="upload-preview">` +
     `<b>${escapeHTML(p.name)}</b> ${p.already_imported ? badge('Re-upload · refreshing existing') : ''}<br>` +
+    `${p.account_check ? `<div>Import to <strong>${escapeHTML(p.account_check.account_name)}</strong> · ${p.account_check.matched ? 'Advertiser ID matches import history' : 'Seller unverified'}</div>` : ''}` +
+    `${(p.account_check?.warnings || []).map(w => `<div class="details negative">${escapeHTML(w)}</div>`).join('')}` +
     `Found <b>${number(p.total_records)}</b> records: ` +
     `<strong class="positive">${number(p.new_records)} new</strong>, ` +
     `<strong>${number(p.overlapping_records)} existing records will be safely refreshed (no duplicate counts).</strong>` +
@@ -596,6 +598,7 @@ async function previewUploads() {
   btn.disabled = true;
   btn.textContent = 'Reading files…';
   previews = [];
+  renderPreviews();
   try {
     for (const { kind, file } of selected) {
       previews.push(await api('/api/import/preview', {
@@ -606,6 +609,10 @@ async function previewUploads() {
       }));
     }
     renderPreviews();
+  } catch (error) {
+    previews = [];
+    renderPreviews();
+    throw error;
   } finally {
     btn.disabled = false;
     btn.textContent = 'Preview selected files';
@@ -754,9 +761,15 @@ document.addEventListener('click', e => run(async () => {
   }
   if (b.id === 'preview-import') await previewUploads();
   if (b.id === 'commit-import') {
+    const uncertain = previews.filter(p => p.account_check?.requires_confirmation);
+    if (uncertain.length) {
+      const account = uncertain[0].account_check.account_name;
+      const files = uncertain.map(p => p.name).join('\n');
+      if (!window.confirm(`Confirm these reports belong to ${account}:\n\n${files}`)) return;
+    }
     b.disabled = true;
     try {
-      const res = await api('/api/import/commit', { tokens: previews.map(p => p.token) });
+      const res = await api('/api/import/commit', { tokens: previews.map(p => p.token), confirm_account: uncertain.length > 0 });
       const added = res.imported.reduce((n, r) => n + (r.added_records || 0), 0);
       const updated = res.imported.reduce((n, r) => n + (r.updated_records || 0), 0);
       lastImportSummary = `<div class="notice info">Import complete: ${number(added)} records added, ${number(updated)} existing records refreshed. ${escapeHTML(stockImportMessage(res.stock))} <button class="secondary-btn" data-nav="dashboard">Open Overview</button></div>`;
@@ -769,14 +782,21 @@ document.addEventListener('click', e => run(async () => {
   }
   if (b.id === 'auto-import-all') {
     const scans = await api('/api/scan-downloads');
-    let count = 0;
-    for (const f of scans) {
-      const loaded=await api('/api/import/scan-load', { path: f.path });
-      if(loaded.stock?.state!=='updated')toast(stockImportMessage(loaded.stock));
-      count++;
+    if (!scans.length) return;
+    b.disabled = true;
+    previews = [];
+    renderPreviews();
+    try {
+      const batch = [];
+      for (const f of scans) {
+        batch.push(await api('/api/import/preview', { input_name: f.name }));
+      }
+      previews = batch;
+      renderPreviews();
+      $('#previews').scrollIntoView({block: 'nearest'});
+    } finally {
+      b.disabled = false;
     }
-    toast(`Imported ${count} file(s) from input/ folder!`);
-    await refresh();
   }
   if (b.id === 'save-gst') {
     await api('/api/settings', {

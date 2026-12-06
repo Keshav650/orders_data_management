@@ -23,7 +23,7 @@ from stock_events import after_import
 
 from recon.database import connect
 from recon.engine import report, products, save_products, save_settings, save_recovery, order_detail, create_product, set_product_disabled
-from recon.importer import parse_file, preview, commit_file, day
+from recon.importer import check_export_account, parse_file, preview, commit_file, day
 from team_auth import read_credentials, validate as validate_credentials
 
 ROOT = Path(__file__).resolve().parent
@@ -189,6 +189,9 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                         if len(payload) > 50 * 1024 * 1024:
                             raise ValueError('Each upload must be 50 MB or smaller')
                         parsed = parse_file(Path(body['name']).name, payload, body['kind'], body.get('effective_date', '0001-01-01'))
+                        verified = check_export_account(db, parsed)
+                        if not verified and parsed['kind'] != 'products':
+                            parsed['warnings'].insert(0, 'Seller could not be verified because this account has no identifiable Meesho import history. Confirm the selling account before importing.')
                         token = secrets.token_urlsafe(24)
                         with pending_lock:
                             for old in list(pending):
@@ -197,7 +200,8 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                             if len(pending) >= 15:
                                 raise ValueError('Too many pending previews; commit existing previews first')
                             pending[token] = (time.monotonic(), parsed, account)
-                        self.send(dict(preview(db, parsed), token=token))
+                        self.send(dict(preview(db, parsed), token=token,
+                                       seller_check='matched' if verified else 'unverified' if parsed['kind'] != 'products' else None))
                     elif path == '/api/import/commit':
                         with pending_lock:
                             batches = [pending[t][1] for t in body['tokens'] if t in pending]
@@ -205,7 +209,10 @@ def make_server(db_path, port=8765, host='127.0.0.1', username='team', password=
                                 raise ValueError('Preview expired; preview the files again')
                             if any(pending[t][2]!=account for t in body['tokens']):
                                 raise ValueError('Preview belongs to another selling account; select its account or preview again')
-                            results = [commit_file(db, batch) for batch in batches]
+                            results = []
+                            for batch in batches:
+                                check_export_account(db, batch)
+                                results.append(commit_file(db, batch))
                             db.commit()
                             for token in body['tokens']:
                                 del pending[token]

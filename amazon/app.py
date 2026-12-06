@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from selling_accounts import Accounts
+from upload_account_checks import advertiser_id, check_upload, require_upload_confirmation
 from data_paths import database,check_default
 from stock_events import after_import
 from return_components import component_details, save_component_details
@@ -31,12 +32,34 @@ from recon.importer import parse_file, preview, commit_file, day, scan_local_fol
 ROOT = Path(__file__).resolve().parent
 
 
+def upload_check(accounts, account, db, parsed):
+    if parsed['kind'] == 'products':
+        return None
+    advertisers = {
+        advertiser_id(value)
+        for sheet, _, raw in parsed['rows'] if sheet.startswith('ads_')
+        for field, value in json.loads(raw).items() if field.casefold() == 'advertiser account id'
+    }
+    order_ids = {
+        record.get('amazon_order_id') or record.get('order_id')
+        for table, _, record, _ in parsed['records'] if table in ('orders', 'transactions', 'returns')
+    }
+    return check_upload(accounts, account, db, parsed['digest'], order_ids, advertisers)
+
+
 def make_server(db_path, port=8775, host='127.0.0.1'):
     with connect(db_path):
         pass
     accounts=Accounts(db_path,'amazon')
     if Path(db_path).resolve()==database('amazon').resolve():threading.Thread(target=lambda:after_import('amazon',db_path),daemon=True).start()
     pending, pending_lock = {}, threading.Lock()
+
+    def input_file(account, name):
+        folder = ROOT / 'input' if account == accounts.main else ROOT / 'input' / 'accounts' / account
+        path = (folder / name).resolve()
+        if path.parent != folder.resolve() or not path.is_file():
+            raise ValueError('Choose a file from the selected account’s Amazon input folder.')
+        return path
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -183,8 +206,14 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
                 with connect(account_db) as db:
                     if path == '/api/import/preview':
                         import base64
-                        payload = base64.b64decode(body['payload'], validate=True)
-                        parsed = parse_file(Path(body['name']).name, payload, body.get('kind'), body.get('effective_date', '0001-01-01'))
+                        if 'input_name' in body:
+                            file_path = input_file(account, body['input_name'])
+                            name, payload = file_path.name, file_path.read_bytes()
+                        else:
+                            name = Path(body['name']).name
+                            payload = base64.b64decode(body['payload'], validate=True)
+                        parsed = parse_file(name, payload, body.get('kind'), body.get('effective_date', '0001-01-01'))
+                        check = upload_check(accounts, account, db, parsed)
                         import secrets
                         token = secrets.token_urlsafe(24)
                         with pending_lock:
@@ -192,7 +221,7 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
                                 if time.monotonic() - pending[old][0] > 1800:
                                     del pending[old]
                             pending[token] = (time.monotonic(), parsed, account)
-                        self.send(dict(preview(db, parsed), token=token))
+                        self.send(dict(preview(db, parsed), token=token, account_check=check))
 
                     elif path == '/api/import/commit':
                         with pending_lock:
@@ -201,20 +230,25 @@ def make_server(db_path, port=8775, host='127.0.0.1'):
                                 raise ValueError('Preview expired; please preview files again')
                             if any(pending[t][2]!=account for t in body['tokens']):
                                 raise ValueError('Preview belongs to another selling account; select its account or preview again')
-                            results = [commit_file(db, batch) for batch in batches]
+                            results = []
+                            for batch in batches:
+                                require_upload_confirmation(upload_check(accounts, account, db, batch),
+                                                            body.get('confirm_account'))
+                                results.append(commit_file(db, batch))
                             db.commit()
                             for token in body['tokens']:
                                 del pending[token]
                         self.send({'imported': results,'stock':after_import('amazon',db_path)})
 
                     elif path == '/api/import/scan-load':
-                        file_path = Path(body['path'])
-                        if not file_path.exists():
-                            raise ValueError('File does not exist')
+                        file_path = input_file(account, body['path'])
                         payload = file_path.read_bytes()
                         parsed = parse_file(file_path.name, payload, body.get('kind'), body.get('effective_date', '0001-01-01'))
-                        result = commit_file(db, parsed)
-                        db.commit()
+                        with pending_lock:
+                            require_upload_confirmation(upload_check(accounts, account, db, parsed),
+                                                        body.get('confirm_account'))
+                            result = commit_file(db, parsed)
+                            db.commit()
                         self.send({'imported': result,'stock':after_import('amazon',db_path)})
 
                     elif path == '/api/products/create':

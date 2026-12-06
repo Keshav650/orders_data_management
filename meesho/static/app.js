@@ -120,14 +120,15 @@ async function renderImports(){
  renderPreviews();
 }
 function renderPreviews(){
- $('#previews').innerHTML=previews.map(p=>`<div class="upload-preview"><b>${escapeHTML(p.name)}</b> ${p.already_imported?badge('Re-upload · refresh existing'):''}<br>${Object.entries(p.counts).map(([k,v])=>`${number(v)} ${escapeHTML(k.replaceAll('_',' '))}`).join(' · ')}<br>${number(p.new_records)+' new records; '+number(p.overlapping_records)+' existing records will be refreshed.'}${p.warnings.map(w=>`<div>${escapeHTML(w)}</div>`).join('')}</div>`).join('')+(previews.length?'<button class="primary" id="commit-import">Save previewed files to database</button>':'');
+ $('#previews').innerHTML=previews.map(p=>`<div class="upload-preview"><b>${escapeHTML(p.name)}</b> ${p.seller_check==='matched'?badge('Seller matches import history'):p.seller_check==='unverified'?badge('Seller unverified'):''} ${p.already_imported?badge('Re-upload · refresh existing'):''}<br>${Object.entries(p.counts).map(([k,v])=>`${number(v)} ${escapeHTML(k.replaceAll('_',' '))}`).join(' · ')}<br>${number(p.new_records)+' new records; '+number(p.overlapping_records)+' existing records will be refreshed.'}${p.warnings.map(w=>`<div>${escapeHTML(w)}</div>`).join('')}</div>`).join('')+(previews.length?'<button class="primary" id="commit-import">Save previewed files to database</button>':'');
 }
 function fileBase64(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=reject;reader.readAsDataURL(file);});}
 async function previewUploads(){
  const selected=['orders','payments','products'].flatMap(kind=>[...$('#upload-'+kind).files].map(file=>({kind,file})));
  if(!selected.length)throw new Error('Choose at least one file.');
- const btn=$('#preview-import');btn.disabled=true;btn.textContent='Reading files…';previews=[];
+ const btn=$('#preview-import');btn.disabled=true;btn.textContent='Reading files…';previews=[];renderPreviews();
  try{for(const {kind,file} of selected){if(file.size>50*1024*1024)throw new Error('Each file must be 50 MB or smaller.');previews.push(await api('/api/import/preview',{kind,name:file.name,payload:await fileBase64(file),effective_date:$('#import-effective').value}));}renderPreviews();}
+ catch(error){previews=[];renderPreviews();throw error;}
  finally{btn.disabled=false;btn.textContent='Preview files';}
 }
 async function openOrder(id){

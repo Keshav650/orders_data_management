@@ -7,6 +7,7 @@ import csv
 import hashlib
 import io
 import json
+from pathlib import PurePosixPath
 import re
 import zipfile
 from collections import Counter, defaultdict
@@ -83,6 +84,54 @@ def read_workbook(payload):
         workbook.close()
 
 
+ORDER_EXPORT = re.compile(r'Orders_(?:\d{4}-\d{2}-\d{2}_){3}\d{1,2}_\d{1,2}-\d{1,2}_\d{1,2}_(\d+)\.csv', re.I)
+PAYMENT_EXPORT = re.compile(r'(\d+)_SP_ORDER_ADS_REFERRAL_PAYMENT_FILE_.+\.xlsx', re.I)
+
+
+def payment_workbooks(archive):
+    return [entry for entry in archive.infolist()
+            if entry.filename.lower().endswith('.xlsx') and not entry.filename.startswith('__MACOSX')]
+
+
+def export_account_ids(name, kind, payload=None):
+    if kind == 'orders':
+        match = ORDER_EXPORT.fullmatch(name)
+        return {match[1] if match else None}
+    names = [name]
+    if name.lower().endswith('.zip'):
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            names = [PurePosixPath(entry.filename).name for entry in payment_workbooks(archive)]
+    matches = [PAYMENT_EXPORT.fullmatch(filename) for filename in names]
+    return {match[1] if match else None for match in matches}
+
+
+def check_export_account(db, parsed):
+    if parsed['kind'] == 'products':
+        return False
+    actual = export_account_ids(parsed['name'], parsed['kind'], parsed['payload'])
+    if len(actual - {None}) > 1:
+        raise ValueError('The Meesho payment ZIP contains reports for more than one seller.')
+    expected = set()
+    for row in db.execute("""
+        SELECT name, kind, CASE WHEN kind = 'payments' AND lower(name) LIKE '%.zip'
+                                THEN payload END AS payload
+        FROM imports WHERE kind IN ('orders', 'payments')
+    """):
+        try:
+            expected.update(export_account_ids(row['name'], row['kind'], row['payload']) - {None})
+        except zipfile.BadZipFile:
+            continue
+    if len(expected) > 1:
+        raise ValueError('This selling account has Meesho import history for multiple sellers. Review its import history before importing more reports.')
+    if not expected:
+        return False
+    if actual - {None} and actual - {None} != expected:
+        raise ValueError('This Meesho report belongs to a different seller. Select the correct selling account and preview again.')
+    if actual != expected:
+        raise ValueError('Could not verify the seller for every Meesho report. Use the original export with its Meesho filename intact.')
+    return True
+
+
 def parse_file(name, payload, kind, effective_date):
     if kind not in ('orders', 'payments', 'products'):
         raise ValueError('Choose orders, payments, or products')
@@ -100,7 +149,7 @@ def parse_file(name, payload, kind, effective_date):
     elif name.lower().endswith('.zip') and kind == 'payments':
         tables = []
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            entries = [f for f in archive.infolist() if f.filename.lower().endswith('.xlsx') and not f.filename.startswith('__MACOSX')]
+            entries = payment_workbooks(archive)
             if not entries:
                 raise ValueError('ZIP contains no XLSX payment workbook')
             if sum(f.file_size for f in entries) > 200 * 1024 * 1024:

@@ -121,6 +121,20 @@ class StockTests(unittest.TestCase):
         for doc,cost in ((returned,4000),(override,2500)):
             saved=self.db.execute('SELECT total_cost FROM stock_costs WHERE document_id=?',(doc['id'],)).fetchone()
             self.assertEqual(saved[0],cost)
+    def test_valuation_costs_a_saved_return_when_earlier_stock_cost_becomes_available(self):
+        from business import valuation
+
+        self.post(kind='return',qty=2,when='2026-01-03')
+        self.post(kind='receipt',when='2026-01-04',
+                  items=[dict(product_id=self.a,quantity=1,unit_cost='40')])
+        def product():
+            return next(row for row in valuation(self.db,'2026-01-04')['products']
+                        if row['id']==self.a)
+        self.assertEqual(product()['unknown_units'],2)
+        self.post(kind='receipt',when='2026-01-01',
+                  items=[dict(product_id=self.a,quantity=1,unit_cost='10')])
+        self.assertTrue(product()['complete'])
+        self.assertEqual(product()['value'],7000)
     def test_backup_can_be_restored_and_stock_matches(self):
         self.post(qty=8);self.post(kind='damage',qty=2,when='2026-01-02')
         directory=Path(self.temp.name)/'backups';b=Backups(self.path,directory);status=b.create()

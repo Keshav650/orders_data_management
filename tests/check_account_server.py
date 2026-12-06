@@ -30,8 +30,16 @@ with tempfile.TemporaryDirectory() as folder:
         preview=call('/api/import/preview',body,main);token=preview['token'];commit=dict(token=token) if platform=='flipkart' else dict(tokens=[token])
         try:call('/api/import/commit',commit,second);raise AssertionError('Cross-account preview was accepted')
         except HTTPError as e:assert e.code==400;e.close()
+        if platform!='meesho':
+            assert preview['account_check']['requires_confirmation']
+            try:call('/api/import/commit',commit,main);raise AssertionError('Unverified upload was saved without confirmation')
+            except HTTPError as e:assert e.code==400;e.close()
+            commit['confirm_account']=True
         call('/api/import/commit',commit,main)
-        preview=call('/api/import/preview',body,second);token=preview['token'];call('/api/import/commit',dict(token=token) if platform=='flipkart' else dict(tokens=[token]),second)
+        preview=call('/api/import/preview',body,second);token=preview['token']
+        if platform!='meesho':
+            assert any('exact file' in warning for warning in preview['account_check']['warnings'])
+        call('/api/import/commit',dict(token=token,confirm_account=True) if platform=='flipkart' else dict(tokens=[token],confirm_account=True),second)
         for account,cost in ((main,'100'),(second,'200')):
             if platform=='flipkart':call('/api/product',dict(sku='A',cost=cost,packaging='5'),account)
             else:call('/api/products',dict(updates=[dict(sku='A',cost=cost,packaging='5')],effective_date='0001-01-01'),account)

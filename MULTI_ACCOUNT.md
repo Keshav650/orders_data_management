@@ -16,8 +16,12 @@ Each account has its own database. This permits identical SKUs, order IDs,
 transaction IDs and source file hashes in different accounts without collisions.
 Flipkart folder imports and Amazon input scans use the existing `input/` folder
 for Main account and `input/accounts/<account-id>/` for additional accounts.
-Uploaded files always go to the explicitly selected account. Seller identity is
-not automatically inferred from a report, so verify the selected name first.
+Uploaded files go to the explicitly selected account. Meesho previews compare
+the seller number in the original export filename with import history. Amazon
+Ads previews compare the advertiser account ID with import history and block
+known conflicts. Amazon and Flipkart previews flag exact files and order records
+found in another account. When a preview cannot verify the seller or finds
+overlap, confirm the destination before saving.
 Existing historical data is neither copied nor split. If it already combines
 different sellers, separate source reports and a deliberate migration are needed.
 Selling accounts are business-data scopes, not separate user login permissions.

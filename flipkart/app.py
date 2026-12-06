@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from selling_accounts import Accounts
+from upload_account_checks import check_upload, require_upload_confirmation
 from data_paths import database,check_default
 from stock_events import after_import
 from return_components import component_details, save_component_details
@@ -27,6 +28,11 @@ ROOT=Path(__file__).resolve().parent
 DB_PATH=database('flipkart')
 PORT=8770
 MAX_UPLOAD=25*1024*1024
+
+
+def upload_check(accounts, account, db, parsed):
+    item_ids = {record['item_id'] for key in ('orders', 'transactions', 'returns') for record in parsed[key]}
+    return check_upload(accounts, account, db, parsed['digest'], item_ids)
 
 
 def make_server(db_path=DB_PATH,port=PORT):
@@ -166,6 +172,9 @@ def make_server(db_path=DB_PATH,port=PORT):
                     if len(payload)>MAX_UPLOAD:
                         raise ValueError('File exceeds 25 MB')
                     result=parse_file(name,payload)
+                    with closing(connect(account_db)) as db:
+                        details=preview(result,db)
+                        check=upload_check(accounts,account,db,result)
                     token=secrets.token_urlsafe(24)
                     with lock:
                         expired=[k for k,v in pending.items() if time.monotonic()-v[2]>1800]
@@ -174,8 +183,7 @@ def make_server(db_path=DB_PATH,port=PORT):
                         if len(pending)>=20:
                             pending.pop(next(iter(pending)))
                         pending[token]=(result,payload,time.monotonic(),account)
-                    with closing(connect(account_db)) as db:
-                        self.send(preview(result,db)|dict(token=token))
+                    self.send(details|dict(token=token,account_check=check))
                     return
                 with closing(connect(account_db)) as db:
                     if path=='/api/import/commit':
@@ -184,6 +192,8 @@ def make_server(db_path=DB_PATH,port=PORT):
                             if not data or time.monotonic()-data[2]>1800:
                                 raise ValueError('Preview expired. Preview the file again.')
                             if data[3]!=account:raise ValueError('Preview belongs to another selling account; select its account or preview again')
+                            require_upload_confirmation(upload_check(accounts,account,db,data[0]),
+                                                        value.get('confirm_account'))
                             result=commit_file(db,data[0],data[1])
                             pending.pop(value['token'],None)
                         self.send(result|dict(stock=after_import('flipkart',db_path)))

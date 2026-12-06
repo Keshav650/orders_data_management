@@ -186,7 +186,20 @@ async function importsPage(){
 async function showPreview(value){
  const request=++previewRequest,box=$('#preview-box');box.innerHTML='<p>Reading report…</p>';const r=await api('/api/import/preview',value);if(request!==previewRequest||box!==$('#preview-box'))return;previewToken=r.token;
  box.innerHTML=`<div class="preview-box"><h3>${esc(r.name)}</h3><div class="status-line">${badge(r.kind)}<span>${r.kind==='returns'?`${r.return_count} return records`:`${r.order_count} orders · ${r.transaction_count} financial rows`}</span></div>${r.kind==='payments'?`<p>Bank settlement ${money(r.net)}<br>Source summary ${money(r.summary_net)} · Difference ${money(r.summary_delta)}</p>`:''}${returnImportChecks(r)}<pre>${esc(r.errors.length?'Cannot import:\n'+r.errors.join('\n'):r.warnings.join('\n'))}</pre><button id="commit" ${r.errors.length?'disabled':''}>Save import</button></div>`;
- if(!r.errors.length)$('#commit').onclick=async()=>{const token=r.token;$('#commit').disabled=true;try{const saved=await api('/api/import/commit',{token});notice((saved.duplicate_file?'This file is already imported.':`Saved ${saved.added} new records, updated ${saved.updated}, skipped ${saved.skipped}.`)+' '+stockImportMessage(saved.stock));await refresh();}catch(e){notice(e.message,true);if($('#commit'))$('#commit').disabled=false;}};
+ if(!r.errors.length){
+  const check=r.account_check;
+  const accountInfo=document.createElement('div');
+  accountInfo.textContent=`Import to ${check.account_name} · Seller unverified`;
+  const warnings=document.createElement('p');
+  warnings.textContent=check.warnings.join(' ');
+  $('#commit').before(accountInfo,warnings);
+  $('#commit').onclick=async()=>{
+   if(check.requires_confirmation&&!window.confirm(`Confirm this report belongs to ${check.account_name}.`))return;
+   const token=r.token;$('#commit').disabled=true;
+   try{const saved=await api('/api/import/commit',{token,confirm_account:check.requires_confirmation});notice((saved.duplicate_file?'This file is already imported.':`Saved ${saved.added} new records, updated ${saved.updated}, skipped ${saved.skipped}.`)+' '+stockImportMessage(saved.stock));await refresh();}
+   catch(e){notice(e.message,true);if($('#commit'))$('#commit').disabled=false;}
+  };
+ }
 }
 
 async function detail(id){

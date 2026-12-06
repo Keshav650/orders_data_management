@@ -571,7 +571,7 @@ def import_csv(db,value):
 
 
 def valuation(db,on):
-    """Daily weighted average; unknown historical costs stay visibly unknown.
+    """Daily weighted average, using earlier stock cost for unpriced returns.
 
     Stock transfers between conditions have zero net quantity. Tax recorded on
     purchase lines is excluded; no tax credit eligibility is inferred.
@@ -597,8 +597,12 @@ def valuation(db,on):
         if n>0:
             if r['total_cost'] is None:
                 missing=n-r['corrected_quantity']
-                b['unknown']+=missing
                 b['cost']+=r['corrected_cost']
+                prior_average=last_average_cost.get(r['product_id'])
+                if missing and r['kind']=='return' and prior_average is not None:
+                    b['cost']+=(prior_average*missing).quantize(Decimal('1'),rounding=ROUND_HALF_UP)
+                    missing=0
+                b['unknown']+=missing
                 if missing:
                     missing_sources[r['product_id']].append(dict(
                         document_id=r['id'],reference=r['reference'],kind=r['kind'],
@@ -610,12 +614,13 @@ def valuation(db,on):
             b['cost']-=removed;b['unknown']*=1-fraction;b['outflow_cost']+=removed
         b['quantity']+=n
         if b['quantity']>0 and b['unknown']==0:
-            last_average_cost[r['product_id']]=float(b['cost']/b['quantity'])
+            last_average_cost[r['product_id']]=b['cost']/b['quantity']
         if b['quantity']==0:missing_sources.pop(r['product_id'],None)
     products=[]
     for p in db.execute('SELECT id,sku,name FROM products ORDER BY sku'):
         b=balances[p['id']];complete=b['unknown']==0
         products.append(dict(p)|dict(quantity=b['quantity'],complete=complete,unknown_units=float(b['unknown']),value=int(b['cost'].quantize(Decimal('1'),rounding=ROUND_HALF_UP)) if complete else None,known_value=int(b['cost'].quantize(Decimal('1'),rounding=ROUND_HALF_UP)),average_cost=float(b['cost']/b['quantity']) if complete and b['quantity'] else None))
-        products[-1]['last_average_cost']=last_average_cost.get(p['id'])
+        prior_average=last_average_cost.get(p['id'])
+        products[-1]['last_average_cost']=float(prior_average) if prior_average is not None else None
         if not complete:products[-1]['missing_cost_sources']=missing_sources[p['id']]
     return dict(products=products,complete=all(p['complete'] for p in products),known_value=sum(p['known_value'] for p in products))
