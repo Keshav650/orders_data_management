@@ -255,7 +255,7 @@ def connect(path):
     # Remove superseded Deferred transactions if a Released version already exists
     db.execute("""
         DELETE FROM transactions
-        WHERE status = 'Deferred'
+        WHERE status = 'Deferred' AND COALESCE(order_id, '') != ''
           AND EXISTS (
             SELECT 1 FROM transactions t2
             WHERE t2.order_id = transactions.order_id
@@ -278,6 +278,11 @@ def connect(path):
             updates.append((new_fp, r['fingerprint']))
     for n_fp, o_fp in updates:
         db.execute("UPDATE OR IGNORE transactions SET fingerprint=? WHERE fingerprint=?", (n_fp, o_fp))
+
+    if not db.execute("SELECT 1 FROM settings WHERE key='adjustment_timestamp_v1'").fetchone():
+        from .importer import repair_adjustment_fingerprints
+        repair_adjustment_fingerprints(db)
+        db.execute("INSERT INTO settings VALUES ('adjustment_timestamp_v1','done')")
 
     db.commit()
     return db

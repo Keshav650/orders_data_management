@@ -71,11 +71,21 @@ class StockEventTests(unittest.TestCase):
         self.assertEqual(result['state'],'updated',result);self.assertEqual(self.balance()['sellable'],8)
     def test_failed_delivery_preserves_import_and_task_for_later_recovery(self):
         self.order(status='SHIPPED')
-        with patch('stock_events.subprocess.run',side_effect=subprocess.TimeoutExpired('worker',90)):
+        with patch('stock_events.subprocess.Popen',side_effect=OSError('worker could not start')):
             self.assertEqual(dispatch(self.root,self.stock_path)['state'],'pending')
         self.assertEqual(self.source.execute('SELECT status FROM order_events').fetchone()[0],'SHIPPED')
         self.assertTrue(pending_jobs(self.source));self.assertEqual(self.balance()['sellable'],10)
         self.assertEqual(self.drain()['state'],'updated');self.assertEqual(self.balance()['sellable'],8)
+    def test_slow_worker_keeps_running_after_import_response(self):
+        with patch('stock_events.subprocess.Popen') as launch, patch('stock_events.Thread') as thread:
+            worker=launch.return_value
+            worker.communicate.side_effect=subprocess.TimeoutExpired('worker',90)
+            result=dispatch(self.root,self.stock_path)
+            self.assertEqual(result['state'],'pending')
+            self.assertIn('still running',result['message'])
+            thread.assert_called_once_with(target=worker.communicate,daemon=True)
+            thread.return_value.start.assert_called_once()
+            worker.kill.assert_not_called()
     def test_one_time_handover_preserves_unmapped_orders_for_later_mapping(self):
         self.order(status='SHIPPED',sku='New pack',queued=False)
         first=drain(self.root,self.stock_path,self.root/'backups',bootstrap=True)

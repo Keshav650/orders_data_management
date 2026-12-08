@@ -9,6 +9,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from threading import Thread
 import uuid
 from pathlib import Path
 from data_paths import PROJECT,database
@@ -31,13 +32,19 @@ def queue_orders(db,order_ids):
 def dispatch(root=PROJECT,stock_db=None,bootstrap=False):
     command=[sys.executable,str(PROJECT/'inventory/event_worker.py'),'--root',str(root),'--stock-db',str(stock_db or database('inventory'))]
     if bootstrap:command.append('--bootstrap')
-    options=dict(capture_output=True,text=True,timeout=90,cwd=PROJECT)
+    options=dict(stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,cwd=PROJECT)
     if os.name=='nt':options['creationflags']=subprocess.CREATE_NO_WINDOW
     try:
-        result=subprocess.run(command,**options)
-        if result.returncode:raise ValueError('Stock worker could not complete; the saved task will be retried on the next import, stock change or startup')
-        return json.loads(result.stdout)
-    except (OSError,subprocess.TimeoutExpired,ValueError):
+        worker=subprocess.Popen(command,**options)
+        try:
+            stdout,_=worker.communicate(timeout=90)
+        except subprocess.TimeoutExpired:
+            # Drain the pipes and reap the child without stopping its stock writes.
+            Thread(target=worker.communicate,daemon=True).start()
+            return dict(state='pending',changed=0,message='Import saved. Stock update is still running in the background.')
+        if worker.returncode:raise ValueError('Stock worker could not complete')
+        return json.loads(stdout)
+    except (OSError,ValueError):
         return dict(state='pending',changed=0,message='Import saved. Stock update is pending and will retry on the next import, stock change or startup.')
 
 

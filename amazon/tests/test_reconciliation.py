@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from recon.database import connect
-from recon.importer import parse_file, commit_file, preview, money, day
+from recon.importer import parse_file, commit_file, preview, money, day, transaction_fingerprint
 from recon.engine import report, save_products, create_product, save_recovery, order_detail
 
 SAMPLE_DIR = Path(__file__).resolve().parent.parent / 'sample_files'
@@ -26,6 +26,31 @@ class AmazonReconciliationTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self.temp_dir.cleanup()
+
+    def test_restores_same_day_adjustments_at_distinct_times_without_double_counting(self):
+        csv = (
+            'date/time,settlement id,type,description,total\n'
+            '18 Nov 2026 8:53:56 pm UTC,123,Adjustment,Other,-43.66\n'
+            '18 Nov 2026 9:24:40 pm UTC,123,Adjustment,Other,-43.66\n'
+        ).encode()
+        name = 'transactions.csv'
+        with patch('recon.importer.transaction_fingerprint',
+                   side_effect=lambda record, posted_at: transaction_fingerprint(record)):
+            commit_file(self.db, parse_file(name, csv, 'transactions'))
+        summary = 'SELECT count(*),sum(total) FROM transactions'
+        self.assertEqual(tuple(self.db.execute(summary).fetchone()), (1, -4366))
+        self.db.execute("DELETE FROM settings WHERE key='adjustment_timestamp_v1'")
+        self.db.commit()
+        self.db.close()
+
+        self.db = connect(self.db_path)
+        self.assertEqual(tuple(self.db.execute(summary).fetchone()), (2, -8732))
+        result = commit_file(self.db, parse_file(name, csv, 'transactions'))
+        self.assertEqual(result['added_records'], 0)
+        self.db.commit()
+        self.db.close()
+        self.db = connect(self.db_path)
+        self.assertEqual(tuple(self.db.execute(summary).fetchone()), (2, -8732))
 
     def test_keyword_panels_filter_report_dates_before_ranking(self):
         self.db.executemany("""INSERT INTO ads_search_term

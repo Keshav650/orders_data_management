@@ -225,7 +225,7 @@ def attachment(value):
 
 def write(db,value):
     """All related cash, bill and stock changes commit or roll back together."""
-    from core import canonical,integer,day,post_stock,snapshot,today,next_reference,text
+    from core import canonical,integer,day,post_stock,stock_balances,today,next_reference,text
     action=required(value.get('action'),'Action');request=required(value.get('request_id'),'Request ID')
     fingerprint=hashlib.sha256(canonical(value).encode()).hexdigest()
     db.execute('BEGIN IMMEDIATE')
@@ -487,8 +487,9 @@ def write(db,value):
             else:
                 dates={when}|{r[0] for r in db.execute('SELECT occurred_on FROM documents WHERE occurred_on>=?',(when,))}|{r[0] for r in db.execute('SELECT occurred_on FROM reservations WHERE occurred_on>=?',(when,))}
                 for on in dates:
-                    products={p['id']:p for p in snapshot(db,on)['products']}
-                    if any(products[c['product_id']]['available']<c['units']*qty for c in components):raise ValueError('Insufficient available stock for this reservation')
+                    balances,reserved=stock_balances(db,on)
+                    if any(balances[c['product_id']]['sellable']-reserved[c['product_id']]<c['units']*qty
+                           for c in components):raise ValueError('Insufficient available stock for this reservation')
                 db.execute('INSERT INTO reservations(id,account_id,reference,listing_id,quantity,occurred_on,components) VALUES (?,?,?,?,?,?,?)',(eid,listing['account_id'],ref,lid,qty,when,canonical(components)));rid=eid
             p={'reservation_id':rid}
             if action=='market_dispatch':
@@ -538,9 +539,12 @@ def write(db,value):
         else:raise ValueError('Unknown business action')
         if isinstance(value.get('source'),dict):p['source']=value['source']
         db.execute('UPDATE business_events SET payload=? WHERE id=?',(canonical(p),eid))
-        # Recompute at all future event cutoffs to reject backdated allocations
-        # which would silently overpay bills or spend an advance twice.
-        for cutoff in {when}|{r[0] for r in db.execute('SELECT DISTINCT occurred_on FROM business_events WHERE occurred_on>?',(when,))}:
+        # Warehouse order actions validate their own stock constraints and do not
+        # change supplier bills, payments or expense allocations.
+        cutoffs=()
+        if action not in ('reserve','market_dispatch','release','dispatch_reserved'):
+            cutoffs={when}|{r[0] for r in db.execute('SELECT DISTINCT occurred_on FROM business_events WHERE occurred_on>?',(when,))}
+        for cutoff in cutoffs:
             check=report(db,cutoff)
             if any(b['paid']>b['total'] for b in check['bills']) or any(s['unallocated']<0 for s in check['suppliers']) or any(x['outstanding']<0 for x in check['expenses']):raise ValueError('This date conflicts with a later payment or allocation')
             expense_ids={x['id'] for x in check['expenses']}

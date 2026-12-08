@@ -82,6 +82,50 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def transaction_fingerprint(record, posted_at=None):
+    order_id = record['order_id']
+    fields = ['transactions']
+    if not order_id:
+        fields.append(record['settlement_id'] or '')
+    fields.append(record['type'] or '')
+    if order_id:
+        fields.append(order_id)
+    fields.extend((record['sku'] or '', record['description'] or '',
+                   record['post_date'] or '', record['total'] or 0))
+    if not order_id and record['type'] == 'Adjustment' and posted_at:
+        fields.append(' '.join(text(posted_at).split()).casefold())
+    return digest(fields)
+
+
+def repair_adjustment_fingerprints(db):
+    """Restore adjustments collapsed by the old date-only matching rule."""
+    legacy = {}
+    for row in db.execute("""
+        SELECT * FROM transactions WHERE type='Adjustment' AND COALESCE(order_id,'')=''
+    """):
+        posted_at = json.loads(row['raw']).get('date/time')
+        if posted_at and row['fingerprint'] == transaction_fingerprint(row):
+            legacy[row['fingerprint']] = transaction_fingerprint(row, posted_at)
+    if not legacy:
+        return
+
+    for old_key, new_key in legacy.items():
+        db.execute('UPDATE transactions SET fingerprint=? WHERE fingerprint=?', (new_key, old_key))
+
+    for source in db.execute("SELECT id,name,payload FROM imports WHERE kind='transactions' ORDER BY id DESC"):
+        parsed = parse_file(source['name'], source['payload'], kind='transactions')
+        for table, fingerprint, record, raw in parsed['records']:
+            if record['type'] != 'Adjustment' or record['order_id']:
+                continue
+            if transaction_fingerprint(record) not in legacy:
+                continue
+            data = dict(record, fingerprint=fingerprint, import_id=source['id'], raw=raw)
+            columns = ','.join(data)
+            placeholders = ','.join('?' for _ in data)
+            db.execute(f'INSERT INTO transactions({columns}) VALUES ({placeholders}) ON CONFLICT(fingerprint) DO NOTHING',
+                       tuple(data.values()))
+
+
 def normalize_status(value):
     s = text(value).upper()
     if 'DELIVERED' in s:
@@ -316,10 +360,7 @@ def parse_file(name, payload, kind=None, effective_date='0001-01-01'):
                 # For order-level transactions, settlement_id changes when Amazon moves a transaction from 'Deferred'
                 # to 'Released'. Exclude settlement_id for order transactions so the released payout updates the deferred record
                 # instead of duplicating it.
-                if order_id:
-                    fp = digest(['transactions', t_type, order_id, sku or '', description or '', post_date or '', total_paise or 0])
-                else:
-                    fp = digest(['transactions', settlement_id or '', t_type or '', sku or '', description or '', post_date or '', total_paise or 0])
+                fp = transaction_fingerprint(record, post_raw)
 
             elif kind == 'returns':
                 order_id = text(raw_dict.get('Order ID', raw_dict.get('order id')))

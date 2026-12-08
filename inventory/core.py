@@ -81,8 +81,13 @@ def integer(value,label='Quantity',minimum=None):
 def day(value):
     try:return date.fromisoformat(str(value)).isoformat()
     except ValueError:raise ValueError('Use a valid YYYY-MM-DD date') from None
-def connect(path):
-    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+def connect(path,read_only=False):
+    path=Path(path)
+    if read_only:
+        db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=30)
+        db.row_factory=sqlite3.Row
+        return db
+    path.parent.mkdir(parents=True,exist_ok=True)
     db=sqlite3.connect(path,timeout=30);db.row_factory=sqlite3.Row
     db.executescript(SCHEMA)
     from business import SCHEMA as BUSINESS_SCHEMA
@@ -242,14 +247,19 @@ def post_stock(db,value,managed=False,price_return=False):
         if not managed:db.rollback()
         raise
 
-def snapshot(db,on=None):
-    on=day(on or today());products=[dict(r) for r in db.execute('SELECT * FROM products ORDER BY sku')]
+def stock_balances(db,on):
     counts=defaultdict(lambda:dict(sellable=0,damaged=0))
     for r in db.execute('SELECT m.product_id,m.bucket,SUM(m.quantity) n FROM movements m JOIN documents d ON d.id=m.document_id WHERE d.occurred_on<=? GROUP BY m.product_id,m.bucket',(on,)):
         counts[r['product_id']][r['bucket']]=r['n']
     reserved=defaultdict(int)
     for r in db.execute('SELECT * FROM reservations WHERE occurred_on<=? AND (closed_on IS NULL OR closed_on>?)',(on,on)):
         for c in json.loads(r['components']):reserved[c['product_id']]+=c['units']*r['quantity']
+    return counts,reserved
+
+
+def snapshot(db,on=None):
+    on=day(on or today());products=[dict(r) for r in db.execute('SELECT * FROM products ORDER BY sku')]
+    counts,reserved=stock_balances(db,on)
     for p in products:
         p.update(counts[p['id']]);p['reserved']=reserved[p['id']];p['available']=p['sellable']-p['reserved'];p['low_stock']=p['available']<=p['reorder_level']
         p['awaiting_inspection']=0
@@ -270,11 +280,15 @@ def snapshot(db,on=None):
     return dict(as_of=on,products=products,listings=listings,accounts=[dict(r) for r in db.execute('SELECT * FROM accounts ORDER BY marketplace,name')],documents=documents,
         totals=dict(products=len(products),sellable=sum(p['sellable'] for p in products),damaged=sum(p['damaged'] for p in products),low_stock=sum(p['low_stock'] for p in products)))
 
+def marketplace_accounts(root):
+    return [dict(id=account['id'],marketplace=platform,name=platform.title()+' · '+account['name'])
+            for platform in ('amazon','flipkart','meesho') for account in read_accounts(root,platform)]
+
+
 def sync_accounts(db,root):
     with db:
-        for platform in ('amazon','flipkart','meesho'):
-            for account in read_accounts(root,platform):
-                db.execute('INSERT INTO accounts(id,marketplace,name) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',(account['id'],platform,platform.title()+' · '+account['name']))
+        db.executemany('INSERT INTO accounts(id,marketplace,name) VALUES (:id,:marketplace,:name) ON CONFLICT(id) DO UPDATE SET name=excluded.name',
+                       marketplace_accounts(root))
 
 
 def marketplace_candidates(root):

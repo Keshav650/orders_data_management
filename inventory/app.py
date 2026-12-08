@@ -11,7 +11,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs,urlparse
-from core import connect,snapshot,save_product,save_listing,post_stock,marketplace_candidates,export_stock,today,sync_accounts
+from core import connect,snapshot,save_product,save_listing,post_stock,marketplace_accounts,marketplace_candidates,export_stock,today,sync_accounts
 from backups import Backups
 from data_paths import database,backup_root,check_default,data_root
 from manage_data import full_backup
@@ -61,10 +61,14 @@ def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
                 if path=='/api/meta':self.send(dict(app='inventory-workspace',today=today(),token=token,db_path=str(db_path),data_root=str(data_root()),backup_root=str(backup_root())));return
                 if path=='/api/backup/status':self.send(backups.status());return
                 if path=='/api/candidates':self.send(marketplace_candidates(ROOT.parent));return
-                with closing(connect(db_path)) as db:
+                with closing(connect(db_path,read_only=True)) as db:
                     if path=='/api/stock':
-                        sync_accounts(db,ROOT.parent)
-                        self.send(snapshot(db,q.get('as_of')))
+                        result=snapshot(db,q.get('as_of'))
+                        accounts={account['id']:account for account in [*result['accounts'],*marketplace_accounts(ROOT.parent)]}
+                        result['accounts']=sorted(accounts.values(),key=lambda account:(account['marketplace'],account['name']))
+                        for listing in result['listings']:
+                            listing['account_name']=accounts[listing['account_id']]['name']
+                        self.send(result)
                     elif path=='/api/business':
                         result=business.report(db,q.get('as_of'));result['valuation']=business.valuation(db,result['as_of']);result['marketplace_returns']=return_tracking.report(db,result['as_of'],ROOT.parent);self.send(result)
                     elif path=='/api/marketplace/preview':self.send(marketplace_stock.preview(db,ROOT.parent,q.get('since')))
@@ -95,7 +99,9 @@ def make_server(db_path=DB,port=PORT,backup_dir=BACKUP_DIR):
                 if self.path=='/api/backup/all':self.send(full_backup());return
                 with closing(connect(db_path)) as db:
                     if self.path=='/api/product':result=dict(id=save_product(db,value))
-                    elif self.path=='/api/listing':result=dict(id=save_listing(db,value))
+                    elif self.path=='/api/listing':
+                        sync_accounts(db,ROOT.parent)
+                        result=dict(id=save_listing(db,value))
                     elif self.path=='/api/movement':result=post_stock(db,value)
                     elif self.path=='/api/business':result=business.write(db,value)
                     elif self.path=='/api/bill/preview':self.send(business.import_csv(db,value));return

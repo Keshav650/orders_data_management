@@ -179,6 +179,14 @@ class HttpTests(unittest.TestCase):
                 self.assertIn('data_root',meta)
                 for path in ('/','/app.js','/business.js','/style.css','/api/stock','/api/business','/api/export','/api/backup/status'):
                     with h.open(url+path) as response:self.assertEqual(response.status,200)
+                writer=connect(Path(temp)/'stock.sqlite3')
+                try:
+                    writer.execute('BEGIN IMMEDIATE')
+                    for path in ('/api/stock','/api/business','/api/stock-sync'):
+                        with h.open(url+path,timeout=5) as response:
+                            self.assertEqual(response.status,200)
+                finally:
+                    writer.close()
                 value=dict(sku='A',name='A',unit='piece')
                 with self.assertRaises(HTTPError) as error:post('/api/product',value)
                 self.assertEqual(error.exception.code,403);error.exception.close()
